@@ -1,0 +1,155 @@
+package com.example.autoquiz.core
+
+import android.graphics.Bitmap
+import android.util.Base64
+import com.example.autoquiz.model.AiAnswer
+import com.example.autoquiz.model.ModelConfig
+import com.example.autoquiz.model.ParsedScreen
+import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
+
+class LlmClient {
+    private val gson = Gson()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .build()
+
+    private val systemPrompt = """
+        你是一个精准的大学课程解题助手。请根据用户提供的题目内容（文字或图片）作答，并严格仅输出一段合法 JSON，不要包含 Markdown 代码块或任何多余文字。
+        JSON 字段规范：
+        {
+          "question_type": "single" | "multiple" | "judge" | "fill_blank" | "short_answer",
+          "choice_answers": ["A"],
+          "text_answers": ["第一空内容", "第二空内容"],
+          "brief_reason": "不超过25字的简短依据"
+        }
+        规则：
+        1. 单选/多选题：choice_answers 填选项大写字母，如 ["A"] 或 ["A","C"]；text_answers 置空数组。
+        2. 判断题：choice_answers 填 ["正确"] 或 ["错误"]；text_answers 置空数组。
+        3. 填空题：text_answers 按空格顺序填入最精简的标准答案（不含“第1空”前缀）；choice_answers 置空数组。
+        4. 简答/论述/计算题：text_answers 填入 1 条条理清晰、分点精炼的完整答案文本；choice_answers 置空数组。
+    """.trimIndent()
+
+    suspend fun solve(
+        config: ModelConfig,
+        screen: ParsedScreen,
+        bitmap: Bitmap?
+    ): AiAnswer = withContext(Dispatchers.IO) {
+        val messages = JsonArray()
+        messages.add(JsonObject().apply {
+            addProperty("role", "system")
+            addProperty("content", systemPrompt)
+        })
+
+        val userPromptText = buildString {
+            appendLine("检测到的题型线索：${screen.detectedTypeHint}")
+            appendLine("页面识别到的选项标签：${screen.optionPoints.keys.joinToString(", ")}")
+            appendLine("OCR 题目文本如下：")
+            appendLine(screen.fullText)
+        }
+
+        val userMessage = JsonObject().apply {
+            addProperty("role", "user")
+            if (config.enableVision && bitmap != null) {
+                val contentArray = JsonArray()
+                contentArray.add(JsonObject().apply {
+                    addProperty("type", "text")
+                    addProperty("text", "请结合截图中的公式、图表与文字精准作答。\n$userPromptText")
+                })
+                contentArray.add(JsonObject().apply {
+                    addProperty("type", "image_url")
+                    add("image_url", JsonObject().apply {
+                        addProperty("url", "data:image/jpeg;base64,${encodeBitmapToBase64(bitmap)}")
+                    })
+                })
+                add("content", contentArray)
+            } else {
+                addProperty("content", userPromptText)
+            }
+        }
+        messages.add(userMessage)
+
+        val payload = JsonObject().apply {
+            addProperty("model", config.modelId)
+            add("messages", messages)
+            addProperty("temperature", 0.1)
+        }
+
+        val rawContent = executeChatCompletion(config, payload)
+        parseAiJson(rawContent)
+    }
+
+    suspend fun testConnection(config: ModelConfig): String = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        val payload = JsonObject().apply {
+            addProperty("model", config.modelId)
+            add("messages", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    addProperty("content", "回复OK")
+                })
+            })
+            addProperty("max_tokens", 10)
+        }
+        val reply = executeChatCompletion(config, payload)
+        val cost = System.currentTimeMillis() - start
+        "连接成功 (${cost}ms)：${reply.take(20)}"
+    }
+
+    private fun executeChatCompletion(config: ModelConfig, payload: JsonObject): String {
+        val url = "${config.baseUrl.trimEnd('/')}/chat/completions"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer ${config.apiKey}")
+            .addHeader("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException("HTTP ${response.code}: ${bodyStr.take(180)}")
+            }
+            val root = gson.fromJson(bodyStr, JsonObject::class.java)
+            return root.getAsJsonArray("choices")
+                .get(0).asJsonObject
+                .getAsJsonObject("message")
+                .get("content").asString
+        }
+    }
+
+    private fun parseAiJson(raw: String): AiAnswer {
+        val noThink = raw.replace(Regex("<think>[\\s\\S]*?</think>"), "").trim()
+        val start = noThink.indexOf('{')
+        val end = noThink.lastIndexOf('}')
+        if (start == -1 || end <= start) {
+            throw IllegalArgumentException("模型未返回有效 JSON：${noThink.take(100)}")
+        }
+        val jsonSlice = noThink.substring(start, end + 1)
+        return gson.fromJson(jsonSlice, AiAnswer::class.java)
+    }
+
+    private fun encodeBitmapToBase64(bitmap: Bitmap): String {
+        val maxWidth = 1080
+        val scaled = if (bitmap.width > maxWidth) {
+            val targetH = (bitmap.height * (maxWidth.toFloat() / bitmap.width)).toInt()
+            Bitmap.createScaledBitmap(bitmap, maxWidth, targetH, true)
+        } else {
+            bitmap
+        }
+        val stream = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 75, stream)
+        if (scaled != bitmap) scaled.recycle()
+        return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+    }
+}
