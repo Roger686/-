@@ -87,9 +87,11 @@ class LlmClient {
         bitmap: Bitmap?
     ): List<AiAnswer> = withContext(Dispatchers.IO) {
         val userPromptText = buildString {
-            appendLine("请按顺序解答以下 ${blocks.size} 道完整题目：")
-            for (b in blocks) {
-                appendLine("=== 题目ID: ${b.id} | 题型线索: ${b.detectedTypeHint} | 识别到的选项: ${b.optionPoints.keys.joinToString(", ")} ===")
+            appendLine("请按顺序解答以下 ${blocks.size} 道完整题目，并严格使用 Q1..Q${blocks.size} 作为 id：")
+            blocks.forEachIndexed { idx, b ->
+                val batchId = "Q${idx + 1}"
+                val origNum = b.questionNumber?.let { " | 原题号: $it" }.orEmpty()
+                appendLine("=== 题目ID: $batchId$origNum | 题型线索: ${b.detectedTypeHint} | 识别到的选项: ${b.optionPoints.keys.joinToString(", ")} ===")
                 appendLine(b.text)
                 appendLine()
             }

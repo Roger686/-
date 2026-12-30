@@ -21,6 +21,12 @@ class OcrLayoutParser {
     private val prevBtnRegex = Regex("上\\s*[一1lI|—\\-]?\\s*[题題]")
     private val progressRegex = Regex("^(\\d{1,3})\\s*/\\s*(\\d{1,3})$")
 
+    // 兼容：A 贸易服务 / A贸易服务(无空格) / c 多媒体(小写) / (A) / A.Internet / A100万元，同时不误匹配 Internet / HTTP 等英文单词
+    private val optionRegex = Regex(
+        "^[(（\\[【]?\\s*([A-Ha-h])(?:[.、,，:：)）\\]】\\s]+|$|(?=[\\u4E00-\\u9FFF0-9《（【“‘\\-+]))"
+    )
+    private val blankHintRegex = Regex("第\\s*[0-9一二三四五六七八九十]+\\s*空|请输入|请填写|在此输入|作答区|答[:：]")
+
     private data class VisualRow(
         val lines: List<OcrLine>
     ) {
@@ -36,11 +42,18 @@ class OcrLayoutParser {
         val rows: MutableList<VisualRow>
     )
 
+    private data class ExtractedOptions(
+        val points: LinkedHashMap<String, PointF>,
+        val texts: LinkedHashMap<String, String>,
+        val selected: LinkedHashSet<String>,
+        val inputFallbacks: MutableList<PointF>
+    )
+
     suspend fun parse(bitmap: Bitmap): ParsedScreen {
         val width = bitmap.width
         val height = bitmap.height
-        val topCutoff = (height * 0.055f).toInt()
-        val bottomCutoff = (height * 0.96f).toInt()
+        val topCutoff = (height * 0.102f).toInt()
+        val bottomCutoff = (height * 0.945f).toInt()
 
         val visionText = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
         val rawLines = mutableListOf<OcrLine>()
@@ -51,9 +64,6 @@ class OcrLayoutParser {
                 val t = normalizeCircledLetters(line.text.trim())
                 if (box.centerY() !in topCutoff..bottomCutoff || t.isBlank()) continue
                 if (t == "写笔记") continue
-                if (box.centerY() < height * 0.105f &&
-                    (t == "章节" || t == "讨论" || t == "返回" || t.startsWith("作业") || t.startsWith("考试"))
-                ) continue
 
                 val elems = line.elements.mapNotNull { el ->
                     val eb = el.boundingBox ?: return@mapNotNull null
@@ -152,20 +162,17 @@ class OcrLayoutParser {
 
         val isAtFinalProgress = progressCurrent != null && progressTotal != null && progressCurrent >= progressTotal
         val fullText = contentRows.joinToString("\n") { it.text }
-        val flatOptions = linkedMapOf<String, PointF>()
-        val flatSelected = linkedSetOf<String>()
-        val flatInputs = mutableListOf<PointF>()
-        extractOptionsAndInputs(bitmap, contentRows, width, flatOptions, flatSelected, flatInputs)
-
+        val flatExtracted = extractOptionsAndInputs(bitmap, contentRows, width)
         val blocks = buildQuestionBlocks(bitmap, contentRows, width, height)
         val overallTypeHint = detectTypeHint(fullText)
 
         return ParsedScreen(
             fullText = fullText,
             detectedTypeHint = overallTypeHint,
-            optionPoints = flatOptions,
-            selectedOptions = flatSelected,
-            inputFallbackPoints = flatInputs,
+            optionPoints = flatExtracted.points,
+            optionTexts = flatExtracted.texts,
+            selectedOptions = flatExtracted.selected,
+            inputFallbackPoints = flatExtracted.inputFallbacks,
             nextButtonPoint = nextBtn,
             hasSubmitOnly = (hasSubmitBtn || isAtFinalProgress) && nextBtn == null,
             hasBottomAnchor = hasBottomAnchor,
@@ -302,10 +309,7 @@ class OcrLayoutParser {
         }
 
         if (rawBlocks.isEmpty()) {
-            val opts = linkedMapOf<String, PointF>()
-            val sel = linkedSetOf<String>()
-            val inputs = mutableListOf<PointF>()
-            extractOptionsAndInputs(bitmap, preamble, width, opts, sel, inputs)
+            val ext = extractOptionsAndInputs(bitmap, preamble, width)
             val text = preamble.joinToString("\n") { it.text }
             val typeHint = detectTypeHint(text)
             return listOf(
@@ -316,9 +320,10 @@ class OcrLayoutParser {
                     optionASignature = extractOptionASignature(preamble, width),
                     detectedTypeHint = typeHint,
                     text = text,
-                    optionPoints = opts,
-                    selectedOptions = sel,
-                    inputFallbackPoints = inputs,
+                    optionPoints = ext.points,
+                    optionTexts = ext.texts,
+                    selectedOptions = ext.selected,
+                    inputFallbackPoints = ext.inputFallbacks,
                     topY = preamble.first().top,
                     bottomY = preamble.last().bottom,
                     isLikelyComplete = true
@@ -329,14 +334,11 @@ class OcrLayoutParser {
         val combinedBlocks = mutableListOf<RawBlock>()
 
         if (preamble.isNotEmpty()) {
-            val preOpts = linkedMapOf<String, PointF>()
-            val preSel = linkedSetOf<String>()
-            val preInputs = mutableListOf<PointF>()
-            extractOptionsAndInputs(bitmap, preamble, width, preOpts, preSel, preInputs)
+            val preExt = extractOptionsAndInputs(bitmap, preamble, width)
             val preStem = buildStemSignature(preamble, width)
-            val hasFullHeadOptions = (preOpts.containsKey("A") && preOpts.containsKey("B")) ||
-                (preOpts.containsKey("正确") && preOpts.containsKey("错误"))
-            val hasTextArea = preInputs.isNotEmpty() && preStem.length >= 10
+            val hasFullHeadOptions = (preExt.points.containsKey("A") && preExt.points.containsKey("B")) ||
+                (preExt.points.containsKey("正确") && preExt.points.containsKey("错误"))
+            val hasTextArea = preExt.inputFallbacks.isNotEmpty() && preStem.length >= 10
             if ((hasFullHeadOptions && preStem.length >= 6) || hasTextArea) {
                 combinedBlocks.add(RawBlock(questionNumber = null, rows = preamble))
             }
@@ -345,11 +347,7 @@ class OcrLayoutParser {
         combinedBlocks.addAll(rawBlocks)
 
         return combinedBlocks.mapIndexed { idx, raw ->
-            val opts = linkedMapOf<String, PointF>()
-            val sel = linkedSetOf<String>()
-            val inputs = mutableListOf<PointF>()
-            extractOptionsAndInputs(bitmap, raw.rows, width, opts, sel, inputs)
-
+            val ext = extractOptionsAndInputs(bitmap, raw.rows, width)
             val blockText = raw.rows.joinToString("\n") { it.text }
             val typeHint = detectTypeHint(blockText)
             val topY = raw.rows.first().top
@@ -358,15 +356,15 @@ class OcrLayoutParser {
             val isChoice = typeHint != "填空题" && typeHint != "简答题"
 
             val complete = if (!isLast) {
-                if (isChoice) opts.size >= 2 else true
+                if (isChoice) ext.points.size >= 2 else true
             } else {
                 when {
                     typeHint == "判断题" -> {
-                        ((opts.containsKey("正确") && opts.containsKey("错误")) || opts.size >= 2) &&
+                        ((ext.points.containsKey("正确") && ext.points.containsKey("错误")) || ext.points.size >= 2) &&
                             bottomY < height * 0.91f
                     }
-                    isChoice -> opts.size >= 4 && bottomY < height * 0.91f
-                    else -> inputs.isNotEmpty() && bottomY < height * 0.88f
+                    isChoice -> ext.points.size >= 4 && bottomY < height * 0.91f
+                    else -> ext.inputFallbacks.isNotEmpty() && bottomY < height * 0.88f
                 }
             }
 
@@ -377,9 +375,10 @@ class OcrLayoutParser {
                 optionASignature = extractOptionASignature(raw.rows, width),
                 detectedTypeHint = typeHint,
                 text = blockText,
-                optionPoints = opts,
-                selectedOptions = sel,
-                inputFallbackPoints = inputs,
+                optionPoints = ext.points,
+                optionTexts = ext.texts,
+                selectedOptions = ext.selected,
+                inputFallbackPoints = ext.inputFallbacks,
                 topY = topY,
                 bottomY = bottomY,
                 isLikelyComplete = complete
@@ -390,15 +389,16 @@ class OcrLayoutParser {
     private fun extractOptionsAndInputs(
         bitmap: Bitmap,
         rows: List<VisualRow>,
-        screenWidth: Int,
-        optionPoints: MutableMap<String, PointF>,
-        selectedOptions: MutableSet<String>,
-        inputFallbackPoints: MutableList<PointF>
-    ) {
-        val optionRegex = Regex("^[(（\\[【]?\\s*([A-H])(?:[.、:：)）\\]】\\s]|$)")
-        val blankHintRegex = Regex("第\\s*[0-9一二三四五六七八九十]+\\s*空|请输入|请填写|在此输入|作答区|答[:：]")
+        screenWidth: Int
+    ): ExtractedOptions {
+        val optionPoints = linkedMapOf<String, PointF>()
+        val optionTexts = linkedMapOf<String, String>()
+        val selectedOptions = linkedSetOf<String>()
+        val inputFallbackPoints = mutableListOf<PointF>()
+        val letterRowIndex = mutableMapOf<String, Int>()
+        val matchedRows = mutableSetOf<Int>()
 
-        for (row in rows) {
+        for ((rowIdx, row) in rows.withIndex()) {
             val t = row.text.trim()
             val firstLine = row.firstLine
             val firstBox = firstLine.rect
@@ -411,36 +411,42 @@ class OcrLayoutParser {
 
             val match = optionRegex.find(t)
             if (match != null && firstBox.left < screenWidth * 0.35f) {
-                val letter = match.groupValues[1]
-                optionPoints.putIfAbsent(letter, safeTapPoint)
+                val letter = match.groupValues[1].uppercase()
+                val body = t.removePrefix(match.value).trim()
+
+                optionPoints[letter] = safeTapPoint
+                if (body.isNotEmpty()) optionTexts[letter] = body
+                letterRowIndex[letter] = rowIdx
+                matchedRows.add(rowIdx)
 
                 val selected = isBadgeFilledWithAccent(bitmap, badgeBox, screenWidth, checkLeftRadio = false)
                 if (selected) {
                     selectedOptions.add(letter)
                 }
 
-                val body = t.removePrefix(match.value).trim()
                 if (isTrueText(body)) {
-                    optionPoints.putIfAbsent("正确", safeTapPoint)
-                    optionPoints.putIfAbsent("对", safeTapPoint)
+                    optionPoints["正确"] = safeTapPoint
+                    optionPoints["对"] = safeTapPoint
                     if (selected) selectedOptions.add("正确")
                 } else if (isFalseText(body)) {
-                    optionPoints.putIfAbsent("错误", safeTapPoint)
-                    optionPoints.putIfAbsent("错", safeTapPoint)
+                    optionPoints["错误"] = safeTapPoint
+                    optionPoints["错"] = safeTapPoint
                     if (selected) selectedOptions.add("错误")
                 }
             } else {
                 when {
                     isTrueText(t) -> {
-                        optionPoints.putIfAbsent("正确", safeTapPoint)
-                        optionPoints.putIfAbsent("对", safeTapPoint)
+                        optionPoints["正确"] = safeTapPoint
+                        optionPoints["对"] = safeTapPoint
+                        matchedRows.add(rowIdx)
                         if (isBadgeFilledWithAccent(bitmap, badgeBox, screenWidth, checkLeftRadio = true)) {
                             selectedOptions.add("正确")
                         }
                     }
                     isFalseText(t) -> {
-                        optionPoints.putIfAbsent("错误", safeTapPoint)
-                        optionPoints.putIfAbsent("错", safeTapPoint)
+                        optionPoints["错误"] = safeTapPoint
+                        optionPoints["错"] = safeTapPoint
+                        matchedRows.add(rowIdx)
                         if (isBadgeFilledWithAccent(bitmap, badgeBox, screenWidth, checkLeftRadio = true)) {
                             selectedOptions.add("错误")
                         }
@@ -452,6 +458,60 @@ class OcrLayoutParser {
                 inputFallbackPoints.add(PointF(screenWidth * 0.45f, row.bottom + 45f))
             }
         }
+
+        val rowA = letterRowIndex["A"]
+        if (rowA != null) {
+            val staleLetters = letterRowIndex.filter { (k, idx) -> k != "A" && idx < rowA }.keys.toList()
+            for (k in staleLetters) {
+                optionPoints.remove(k)
+                optionTexts.remove(k)
+                selectedOptions.remove(k)
+                letterRowIndex.remove(k)
+            }
+        }
+
+        // 缺失选项插值恢复（如 OCR 识别出 A、B、D 但漏识圆圈 C 时，按选项列坐标与正文行位置补全 C）
+        val orderedLetters = listOf("A", "B", "C", "D", "E", "F")
+        val presentIndices = orderedLetters.indices.filter { optionPoints.containsKey(orderedLetters[it]) }
+        if (presentIndices.size >= 2) {
+            val minIdx = presentIndices.first()
+            val maxIdx = presentIndices.last()
+            val avgBadgeX = presentIndices.map { optionPoints[orderedLetters[it]]!!.x }.average().toFloat()
+
+            for (missingIdx in (minIdx + 1) until maxIdx) {
+                val missingLetter = orderedLetters[missingIdx]
+                if (optionPoints.containsKey(missingLetter)) continue
+
+                val prevLetter = orderedLetters[missingIdx - 1]
+                val nextLetter = orderedLetters.drop(missingIdx + 1).firstOrNull { optionPoints.containsKey(it) } ?: continue
+                val prevPt = optionPoints[prevLetter] ?: continue
+                val nextPt = optionPoints[nextLetter] ?: continue
+                val gapSteps = orderedLetters.indexOf(nextLetter) - (missingIdx - 1)
+                if (gapSteps <= 1 || nextPt.y <= prevPt.y) continue
+
+                val expectedY = prevPt.y + (nextPt.y - prevPt.y) / gapSteps.toFloat()
+                val candidateRow = rows.withIndex()
+                    .filter { (idx, r) ->
+                        idx !in matchedRows &&
+                            r.centerY > prevPt.y + 18f &&
+                            r.centerY < nextPt.y - 18f &&
+                            abs(r.centerY - expectedY) < (nextPt.y - prevPt.y) * 0.45f
+                    }
+                    .minByOrNull { (_, r) -> abs(r.centerY - expectedY) }
+
+                val inferredY = candidateRow?.value?.centerY ?: expectedY
+                val inferredPt = PointF(avgBadgeX, inferredY)
+                optionPoints[missingLetter] = inferredPt
+                if (candidateRow != null) {
+                    optionTexts[missingLetter] = candidateRow.value.text.trim()
+                }
+                if (isSolidAccentBadgeAt(bitmap, avgBadgeX, inferredY, screenWidth * 0.019f, screenWidth * 0.034f)) {
+                    selectedOptions.add(missingLetter)
+                }
+            }
+        }
+
+        return ExtractedOptions(optionPoints, optionTexts, selectedOptions, inputFallbackPoints)
     }
 
     private fun computeLetterBadgeRect(elemRect: Rect): Rect {
@@ -464,11 +524,6 @@ class OcrLayoutParser {
         }
     }
 
-    /**
-     * 环形 + 整圆双阈值检测选项是否被实心选中（彻底消除未选空心蓝圈+蓝字的误判）：
-     * - 未选中时（空心细圈 + 蓝色字母）：字母周围环形区（0.019W..0.034W）几乎全白，饱和色占比约 0%~10%；
-     * - 已选中时（实心蓝/主题色圆或圆角方框）：环形区饱和色占比高达 90%~100%，整圆占比 >85%。
-     */
     private fun isBadgeFilledWithAccent(
         bitmap: Bitmap,
         badgeRect: Rect,
@@ -550,7 +605,6 @@ class OcrLayoutParser {
     }
 
     private fun buildStemSignature(rows: List<VisualRow>, screenWidth: Int): String {
-        val optionRegex = Regex("^[(（\\[【]?\\s*([A-H])(?:[.、:：)）\\]】\\s]|$)")
         val headerPrefixRegex = Regex(
             "^\\d{1,3}\\s*[.、,，．]?\\s*[\\[【(（]?\\s*(?:单选|多选|判断|填空|简答|论述|计算|分析|名词解释|阅读|完形|主观|客观)[题]?\\s*[\\]】)）]?"
         )
@@ -569,7 +623,7 @@ class OcrLayoutParser {
     }
 
     private fun extractOptionASignature(rows: List<VisualRow>, screenWidth: Int): String {
-        val optARegex = Regex("^[(（\\[【]?\\s*A(?:[.、:：)）\\]】\\s]|$)")
+        val optARegex = Regex("^[(（\\[【]?\\s*[Aa](?:[.、,，:：)）\\]】\\s]+|$|(?=[\\u4E00-\\u9FFF0-9《（【“‘\\-+]))")
         for (row in rows) {
             val t = row.text.trim()
             val match = optARegex.find(t)

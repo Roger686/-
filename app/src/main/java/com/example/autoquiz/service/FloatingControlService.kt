@@ -460,9 +460,63 @@ class FloatingControlService : Service() {
         (miniStatusDot?.background as? GradientDrawable)?.setColor(color)
     }
 
+    /**
+     * 临时切换悬浮窗触摸穿透（FLAG_NOT_TOUCHABLE）：
+     * 在执行自动点击选项或滚屏拖动时短暂穿透，确保即使选项刚好被悬浮窗盖住，点击也能 100% 精准穿透到下方题目，
+     * 绝不会被悬浮窗拦下，也不会误点到面板自己的“暂停/关闭”按钮。
+     */
+    private fun setOverlayTouchable(touchable: Boolean) {
+        val container = floatingContainer ?: return
+        val params = layoutParams ?: return
+        if (touchable) {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            container.alpha = 1.0f
+        } else {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            container.alpha = 0.32f
+        }
+        runCatching { windowManager.updateViewLayout(container, params) }
+    }
+
+    private suspend fun performPassthroughTap(
+        acc: AutoClickAccessibilityService,
+        x: Float,
+        y: Float
+    ): Boolean {
+        setOverlayTouchable(false)
+        delay(45)
+        return try {
+            acc.performTap(x, y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
+        } finally {
+            setOverlayTouchable(true)
+        }
+    }
+
+    private suspend fun performPassthroughScroll(
+        acc: AutoClickAccessibilityService,
+        dyPx: Float,
+        scrollDownContent: Boolean,
+        targetSpeedDpPerSec: Float = 210f
+    ): Boolean {
+        setOverlayTouchable(false)
+        delay(40)
+        return try {
+            acc.performPrecisionScroll(
+                screenWidth = realScreenWidth,
+                screenHeight = realScreenHeight,
+                dyPx = dyPx,
+                scrollDownContent = scrollDownContent,
+                targetSpeedDpPerSec = targetSpeedDpPerSec
+            )
+        } finally {
+            setOverlayTouchable(true)
+        }
+    }
+
     private fun stopLoop(resetIndicator: Boolean = true) {
         activeLoopMode = LoopMode.NONE
         runJob?.cancel()
+        setOverlayTouchable(true)
         stylePillButton(scrollBtn, "滚屏连答", "#059669")
         stylePillButton(pageBtn, "翻页连答", "#7C3AED")
         if (resetIndicator) {
@@ -586,7 +640,6 @@ class FloatingControlService : Service() {
             var answeredCount = 0
             var skippedCount = 0
             var repairedCount = 0
-            var visualDetectorConfirmed = false
 
             var lastFullText = ""
             var staleScrollCount = 0
@@ -620,9 +673,6 @@ class FloatingControlService : Service() {
                     val justSkippedLabels = mutableListOf<String>()
 
                     for (block in parsed.blocks) {
-                        if (block.isVisuallyAnswered) {
-                            visualDetectorConfirmed = true
-                        }
                         val alreadyInSession = isBlockAlreadySolved(block, handledBlocks)
                         val answeredOnScreen = config.skipAnswered && isBlockAnsweredOnScreen(acc, block)
 
@@ -682,18 +732,16 @@ class FloatingControlService : Service() {
                             parsed = parsed,
                             pendingIncomplete = pendingIncomplete
                         )
-                        val scrolled = acc.performPrecisionScroll(
-                            screenWidth = realScreenWidth,
-                            screenHeight = realScreenHeight,
+                        val scrolled = performPassthroughScroll(
+                            acc = acc,
                             dyPx = dyPx,
                             scrollDownContent = true
                         )
                         if (!scrolled) {
                             updateStatus("滚动手势被系统拦截，偏移重试中...")
                             delay(420)
-                            val retried = acc.performPrecisionScroll(
-                                screenWidth = realScreenWidth,
-                                screenHeight = realScreenHeight,
+                            val retried = performPassthroughScroll(
+                                acc = acc,
                                 dyPx = dyPx,
                                 scrollDownContent = true,
                                 targetSpeedDpPerSec = 240f
@@ -725,10 +773,10 @@ class FloatingControlService : Service() {
                 return@launch
             }
 
-            // ==================== 阶段二：全卷向上回扫查漏补缺 ====================
+            // ==================== 阶段二：全卷向上回扫（仅检查第一次未作答的题） ====================
             if (config.auditAfterFinish && phase1ScrollCount > 0) {
                 setIndicatorColor("#8B5CF6")
-                updateStatus("初轮完毕(答 $answeredCount / 跳 $skippedCount)，开始向上回扫查漏...")
+                updateStatus("初轮完毕(答 $answeredCount / 跳 $skippedCount)，回扫未答题...")
                 delay(500)
 
                 val auditedRetryBlocks = mutableListOf<QuestionBlock>()
@@ -737,10 +785,9 @@ class FloatingControlService : Service() {
                 var auditFailed = false
 
                 while (isActive && activeLoopMode == LoopMode.SCROLL_DOWN) {
-                    val scrolledUp = acc.performPrecisionScroll(
-                        screenWidth = realScreenWidth,
-                        screenHeight = realScreenHeight,
-                        dyPx = realScreenHeight * 0.40f,
+                    val scrolledUp = performPassthroughScroll(
+                        acc = acc,
+                        dyPx = realScreenHeight * 0.38f,
                         scrollDownContent = false
                     )
                     if (!scrolledUp) {
@@ -770,18 +817,15 @@ class FloatingControlService : Service() {
 
                         val missedTargets = mutableListOf<QuestionBlock>()
                         for (block in parsed.blocks) {
-                            if (block.isVisuallyAnswered) {
-                                visualDetectorConfirmed = true
-                            }
+                            // 严格只检查第一次未作答的题：第一轮已成功作答或原本已做的题直接跳过，不复检、不重复点击
+                            if (isBlockAlreadySolved(block, handledBlocks)) continue
+
                             if (isBlockAnsweredOnScreen(acc, block)) {
-                                if (!isBlockAlreadySolved(block, handledBlocks)) {
-                                    handledBlocks.add(block)
-                                    skippedCount++
-                                }
+                                handledBlocks.add(block)
+                                skippedCount++
                                 continue
                             }
 
-                            // 已在回扫中补答过一次的题不再重复
                             if (isBlockAlreadySolved(block, auditedRetryBlocks)) continue
 
                             val readyInAudit = block.isLikelyComplete ||
@@ -790,25 +834,13 @@ class FloatingControlService : Service() {
                                     block.detectedTypeHint == "简答题"))
                             if (!readyInAudit) continue
 
-                            val handledInPhase1 = isBlockAlreadySolved(block, handledBlocks)
-                            val isTextType = block.detectedTypeHint == "填空题" || block.detectedTypeHint == "简答题"
-
-                            // 1) 阶段一未成功作答过的题 -> 必补答；
-                            // 2) 选择/判断题虽点过，但屏幕上无任何实心高亮选项（说明上次未点中）-> 补点一次；
-                            // 3) 填空/简答题若仍检测到明确空输入框 -> 补填一次。
-                            val shouldRepair = !handledInPhase1 ||
-                                (!isTextType && !block.isVisuallyAnswered && (visualDetectorConfirmed || answeredCount > 0)) ||
-                                (isTextType && acc.hasEmptyEditableFieldInRange(block.topY - 40f, block.bottomY + 260f))
-
-                            if (shouldRepair) {
-                                missedTargets.add(block)
-                            }
+                            missedTargets.add(block)
                         }
 
                         if (missedTargets.isNotEmpty()) {
                             val modeTag = if (config.enableVision) "识图" else "文本"
                             val labels = missedTargets.joinToString(",") { it.questionNumber?.let { n -> "第${n}题" } ?: it.id }
-                            updateStatus("回扫发现漏题($labels)，正在补答($modeTag)...")
+                            updateStatus("回扫发现未答题($labels)，补答中($modeTag)...")
 
                             val answers = llmClient.solveBatch(
                                 config,
@@ -827,7 +859,7 @@ class FloatingControlService : Service() {
                             updateStatus("已补漏 $repairedCount 题 · ${batchRes.summary}")
                             delay(420)
                         } else {
-                            updateStatus("回扫复查中 · 初答 $answeredCount / 跳 $skippedCount / 补漏 $repairedCount")
+                            updateStatus("回扫未答题中 · 初答 $answeredCount / 跳 $skippedCount / 补漏 $repairedCount")
                         }
 
                         if (staleTopCount >= 2) {
@@ -987,9 +1019,8 @@ class FloatingControlService : Service() {
 
         // 若未找到且当前屏幕上尚未出现导航栏（说明是一道超长题，按钮还在屏幕下方），下滑后再找一次
         if (nextPt == null && !parsed.navBarVisible) {
-            acc.performPrecisionScroll(
-                screenWidth = realScreenWidth,
-                screenHeight = realScreenHeight,
+            performPassthroughScroll(
+                acc = acc,
                 dyPx = realScreenHeight * 0.38f,
                 scrollDownContent = true
             )
@@ -1011,7 +1042,7 @@ class FloatingControlService : Service() {
 
         if (nextPt != null) {
             delay(350)
-            acc.performTap(nextPt.x, nextPt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
+            performPassthroughTap(acc, nextPt.x, nextPt.y)
             return parsed.fullText
         }
 
@@ -1036,29 +1067,37 @@ class FloatingControlService : Service() {
         val ai = llmClient.solve(config, parsed, if (config.enableVision) bitmap else null)
         copyBtn?.visibility = View.GONE
 
-        when (ai.safeType) {
-            "single", "multiple", "judge" -> {
-                val clicked = mutableListOf<String>()
-                for (ans in ai.safeChoices) {
-                    val pt = resolveChoicePoint(ans, parsed.optionPoints)
-                    if (pt != null) {
-                        acc.performTap(pt.x, pt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
-                        clicked.add(ans)
-                        delay(350)
-                    }
-                }
-                updateStatus("已选 ${clicked.joinToString(",")} · ${ai.safeReason}")
+        if (isTextAnswerType(ai)) {
+            val texts = ai.safeTexts
+            lastGeneratedTextAnswer = texts.joinToString("\n")
+            copyBtn?.visibility = View.VISIBLE
+            setOverlayTouchable(false)
+            delay(45)
+            val count = try {
+                acc.fillTextFields(texts, parsed.inputFallbackPoints)
+            } finally {
+                setOverlayTouchable(true)
             }
-            "fill_blank", "short_answer" -> {
-                val texts = ai.safeTexts
-                lastGeneratedTextAnswer = texts.joinToString("\n")
-                copyBtn?.visibility = View.VISIBLE
-                val count = acc.fillTextFields(texts, parsed.inputFallbackPoints)
-                if (count > 0) {
-                    updateStatus("已自动填入 ${count} 处 · ${ai.safeReason}")
-                } else {
-                    updateStatus("未定位到输入框，请点下方「复制」手动粘贴")
+            if (count > 0) {
+                updateStatus("已自动填入 ${count} 处 · ${ai.safeReason}")
+            } else {
+                updateStatus("未定位到输入框，请点下方「复制」手动粘贴")
+            }
+        } else {
+            val clicked = mutableListOf<String>()
+            val choiceTokens = expandChoiceTokens(ai.safeChoices)
+            for (ans in choiceTokens) {
+                val pt = resolveChoicePoint(ans, parsed.optionPoints, parsed.optionTexts)
+                if (pt != null) {
+                    val ok = performPassthroughTap(acc, pt.x, pt.y)
+                    if (ok) clicked.add(ans)
+                    delay(320)
                 }
+            }
+            if (clicked.isNotEmpty()) {
+                updateStatus("已选 ${clicked.joinToString(",")} · ${ai.safeReason}")
+            } else {
+                updateStatus("未点中（选项坐标未匹配）· ${ai.safeReason}")
             }
         }
 
@@ -1073,52 +1112,73 @@ class FloatingControlService : Service() {
         blocks: List<QuestionBlock>,
         answers: List<AiAnswer>
     ): BatchApplyResult {
-        val blockById = blocks.associateBy { it.id.uppercase() }
+        val batchIdToIndex = blocks.indices.associateBy { "Q${it + 1}" }
+        val qNumToIndex = mutableMapOf<String, Int>()
+        blocks.forEachIndexed { idx, b ->
+            val qn = b.questionNumber
+            if (!qn.isNullOrBlank()) qNumToIndex.putIfAbsent(qn, idx)
+        }
+        val usedIndices = mutableSetOf<Int>()
+
         val results = mutableListOf<String>()
         val succeededIds = mutableSetOf<String>()
         val textCollector = mutableListOf<String>()
 
         for ((index, ai) in answers.withIndex()) {
-            val block = blockById[ai.safeId.uppercase()] ?: blocks.getOrNull(index) ?: continue
+            val rawId = ai.safeId.uppercase()
+            val digitsOnly = rawId.filter { it.isDigit() }
+            val resolvedIdx = when {
+                batchIdToIndex[rawId] != null && batchIdToIndex[rawId] !in usedIndices -> batchIdToIndex[rawId]!!
+                qNumToIndex[digitsOnly] != null && qNumToIndex[digitsOnly] !in usedIndices -> qNumToIndex[digitsOnly]!!
+                index in blocks.indices && index !in usedIndices -> index
+                else -> blocks.indices.firstOrNull { it !in usedIndices } ?: continue
+            }
+            usedIndices.add(resolvedIdx)
+
+            val block = blocks[resolvedIdx]
             val qLabel = block.questionNumber?.let { "${it}题" } ?: block.id
 
-            when (ai.safeType) {
-                "single", "multiple", "judge" -> {
-                    val clicked = mutableListOf<String>()
-                    for (ans in ai.safeChoices) {
-                        val pt = resolveChoicePoint(ans, block.optionPoints)
-                        if (pt != null) {
-                            val ok = acc.performTap(pt.x, pt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
-                            if (ok) clicked.add(ans)
-                            delay(320)
-                        }
-                    }
-                    if (clicked.isNotEmpty()) {
-                        succeededIds.add(block.id.uppercase())
-                        results.add("$qLabel:${clicked.joinToString("")}")
-                    } else {
-                        results.add("$qLabel:未点中")
-                    }
+            if (isTextAnswerType(ai)) {
+                val texts = ai.safeTexts
+                val joined = texts.joinToString("\n")
+                if (joined.isNotBlank()) {
+                    textCollector.add("[$qLabel]\n$joined")
                 }
-                "fill_blank", "short_answer" -> {
-                    val texts = ai.safeTexts
-                    val joined = texts.joinToString("\n")
-                    if (joined.isNotBlank()) {
-                        textCollector.add("[$qLabel]\n$joined")
-                    }
-                    val count = acc.fillTextFieldsInRange(
+                setOverlayTouchable(false)
+                delay(45)
+                val count = try {
+                    acc.fillTextFieldsInRange(
                         texts,
                         block.inputFallbackPoints,
                         block.topY - 40f,
                         block.bottomY + 260f
                     )
-                    if (count > 0) {
-                        succeededIds.add(block.id.uppercase())
+                } finally {
+                    setOverlayTouchable(true)
+                }
+                if (count > 0) {
+                    succeededIds.add(block.id.uppercase())
+                }
+                results.add("$qLabel:填${count}空")
+            } else {
+                val clicked = mutableListOf<String>()
+                val choiceTokens = expandChoiceTokens(ai.safeChoices)
+                for (ans in choiceTokens) {
+                    val pt = resolveChoicePoint(ans, block.optionPoints, block.optionTexts)
+                    if (pt != null) {
+                        val ok = performPassthroughTap(acc, pt.x, pt.y)
+                        if (ok) clicked.add(ans)
+                        delay(300)
                     }
-                    results.add("$qLabel:填${count}空")
+                }
+                if (clicked.isNotEmpty()) {
+                    succeededIds.add(block.id.uppercase())
+                    results.add("$qLabel:${clicked.joinToString("")}")
+                } else {
+                    results.add("$qLabel:未点中")
                 }
             }
-            delay(220)
+            delay(200)
         }
 
         if (textCollector.isNotEmpty()) {
@@ -1126,6 +1186,48 @@ class FloatingControlService : Service() {
             copyBtn?.visibility = View.VISIBLE
         }
         return BatchApplyResult(results.joinToString(" "), succeededIds)
+    }
+
+    private fun isTextAnswerType(ai: AiAnswer): Boolean {
+        val t = ai.safeType
+        if (t in setOf("fill_blank", "short_answer", "fill", "blank", "essay", "subjective", "填空", "简答", "填空题", "简答题", "论述题", "计算题")) {
+            return true
+        }
+        if (t in setOf("single", "multiple", "judge", "single_choice", "multiple_choice", "choice", "judgment", "true_false", "单选", "多选", "判断", "单选题", "多选题", "判断题")) {
+            return false
+        }
+        return ai.safeChoices.isEmpty() && ai.safeTexts.isNotEmpty()
+    }
+
+    private fun expandChoiceTokens(rawList: List<String>): List<String> {
+        val out = linkedSetOf<String>()
+        val judgeSet = setOf("正确", "错误", "对", "错", "TRUE", "FALSE", "T", "F", "√", "×")
+        val pureMultiLetters = Regex("^[A-H](?:[,，、;；/\\s]*[A-H])+$")
+        val leadingLetter = Regex("^(?:选项|答案)?[(（\\[【]?\\s*([A-H])(?:[.、,，:：)）\\]】\\s]+|$)")
+
+        for (raw in rawList) {
+            val cleaned = raw.trim()
+            if (cleaned.isEmpty()) continue
+            val upper = cleaned.uppercase()
+
+            if (upper in judgeSet) {
+                out.add(upper)
+                continue
+            }
+            if (pureMultiLetters.matches(upper)) {
+                for (ch in upper) {
+                    if (ch in 'A'..'H') out.add(ch.toString())
+                }
+                continue
+            }
+            val leadMatch = leadingLetter.find(upper)
+            if (leadMatch != null) {
+                out.add(leadMatch.groupValues[1])
+                continue
+            }
+            out.add(cleaned)
+        }
+        return out.toList()
     }
 
     private suspend fun captureWithoutOverlay(): Bitmap? {
@@ -1211,14 +1313,38 @@ class FloatingControlService : Service() {
         return 1f - (prev[m].toFloat() / maxOf(n, m).toFloat())
     }
 
-    private fun resolveChoicePoint(ans: String, map: Map<String, PointF>): PointF? {
+    private fun resolveChoicePoint(
+        ans: String,
+        map: Map<String, PointF>,
+        optionTexts: Map<String, String> = emptyMap()
+    ): PointF? {
         val clean = ans.trim().uppercase()
         map[clean]?.let { return it }
-        return when (clean) {
-            "正确", "对", "TRUE", "T", "√" -> map["正确"] ?: map["对"] ?: map["A"]
-            "错误", "错", "FALSE", "F", "×" -> map["错误"] ?: map["错"] ?: map["B"]
-            else -> null
+        when (clean) {
+            "正确", "对", "TRUE", "T", "√" -> return map["正确"] ?: map["对"] ?: map["A"]
+            "错误", "错", "FALSE", "F", "×" -> return map["错误"] ?: map["错"] ?: map["B"]
         }
+        val normAns = ans.replace(Regex("[\\s\\p{Punct}，。？！；：（）【】《》、]"), "")
+        if (normAns.length >= 2 && optionTexts.isNotEmpty()) {
+            var bestKey: String? = null
+            var bestScore = 0f
+            for ((k, body) in optionTexts) {
+                val normBody = body.replace(Regex("[\\s\\p{Punct}，。？！；：（）【】《》、]"), "")
+                if (normBody.isEmpty()) continue
+                if (normBody == normAns || normBody.contains(normAns) || normAns.contains(normBody)) {
+                    map[k]?.let { return it }
+                }
+                val sim = levenshteinSimilarity(normAns, normBody)
+                if (sim > bestScore) {
+                    bestScore = sim
+                    bestKey = k
+                }
+            }
+            if (bestKey != null && bestScore >= 0.72f) {
+                return map[bestKey]
+            }
+        }
+        return null
     }
 
     private fun isHighlySimilar(a: String, b: String): Boolean {

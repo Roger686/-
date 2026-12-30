@@ -249,7 +249,7 @@ fun ConfigScreen() {
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.6",
+                                text = "v1.7",
                                 color = BrandBlue,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -505,7 +505,7 @@ fun ConfigScreen() {
                 ToggleSettingRow(
                     icon = Icons.Rounded.FactCheck,
                     title = "完成后自动回扫查漏",
-                    subtitle = "滚屏到底后自动向上复查全卷，发现漏题或未点中立即补答",
+                    subtitle = "滚屏到底后自动向上回扫，仅补答第一轮未作答的题，不重复点击已做题",
                     checked = config.auditAfterFinish,
                     onCheckedChange = {
                         config = config.copy(auditAfterFinish = it)
