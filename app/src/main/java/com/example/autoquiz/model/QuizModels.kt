@@ -30,6 +30,7 @@ data class QuestionBlock(
     val id: String,
     val questionNumber: String?,
     val stemSignature: String,
+    val optionASignature: String = "",
     val detectedTypeHint: String,
     val text: String,
     val optionPoints: Map<String, PointF>,

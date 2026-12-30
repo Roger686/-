@@ -313,6 +313,7 @@ class OcrLayoutParser {
                     id = "Q1",
                     questionNumber = null,
                     stemSignature = buildStemSignature(preamble, width),
+                    optionASignature = extractOptionASignature(preamble, width),
                     detectedTypeHint = typeHint,
                     text = text,
                     optionPoints = opts,
@@ -373,6 +374,7 @@ class OcrLayoutParser {
                 id = "Q${idx + 1}",
                 questionNumber = raw.questionNumber,
                 stemSignature = buildStemSignature(raw.rows, width),
+                optionASignature = extractOptionASignature(raw.rows, width),
                 detectedTypeHint = typeHint,
                 text = blockText,
                 optionPoints = opts,
@@ -462,37 +464,53 @@ class OcrLayoutParser {
         }
     }
 
+    /**
+     * 环形 + 整圆双阈值检测选项是否被实心选中（彻底消除未选空心蓝圈+蓝字的误判）：
+     * - 未选中时（空心细圈 + 蓝色字母）：字母周围环形区（0.019W..0.034W）几乎全白，饱和色占比约 0%~10%；
+     * - 已选中时（实心蓝/主题色圆或圆角方框）：环形区饱和色占比高达 90%~100%，整圆占比 >85%。
+     */
     private fun isBadgeFilledWithAccent(
         bitmap: Bitmap,
         badgeRect: Rect,
         screenWidth: Int,
         checkLeftRadio: Boolean
     ): Boolean {
-        val radius = (badgeRect.height() * 0.85f)
-            .coerceIn(screenWidth * 0.016f, screenWidth * 0.036f)
-        val centerRatio = sampleAccentRatio(bitmap, badgeRect.exactCenterX(), badgeRect.exactCenterY(), radius)
-        if (centerRatio >= 0.40f) return true
+        val rInner = screenWidth * 0.019f
+        val rOuter = screenWidth * 0.034f
+        if (isSolidAccentBadgeAt(bitmap, badgeRect.exactCenterX(), badgeRect.exactCenterY(), rInner, rOuter)) {
+            return true
+        }
 
         if (checkLeftRadio && badgeRect.left > screenWidth * 0.09f) {
             val leftCx = badgeRect.left - screenWidth * 0.052f
-            val leftRatio = sampleAccentRatio(bitmap, leftCx, badgeRect.exactCenterY(), radius)
-            if (leftRatio >= 0.40f) return true
+            if (isSolidAccentBadgeAt(bitmap, leftCx, badgeRect.exactCenterY(), rInner, rOuter)) {
+                return true
+            }
         }
         return false
     }
 
-    private fun sampleAccentRatio(bitmap: Bitmap, cx: Float, cy: Float, radius: Float): Float {
+    private fun isSolidAccentBadgeAt(
+        bitmap: Bitmap,
+        cx: Float,
+        cy: Float,
+        rInner: Float,
+        rOuter: Float
+    ): Boolean {
         val w = bitmap.width
         val h = bitmap.height
-        val x0 = (cx - radius).toInt().coerceIn(0, w - 1)
-        val x1 = (cx + radius).toInt().coerceIn(0, w - 1)
-        val y0 = (cy - radius).toInt().coerceIn(0, h - 1)
-        val y1 = (cy + radius).toInt().coerceIn(0, h - 1)
-        val r2 = radius * radius
+        val x0 = (cx - rOuter).toInt().coerceIn(0, w - 1)
+        val x1 = (cx + rOuter).toInt().coerceIn(0, w - 1)
+        val y0 = (cy - rOuter).toInt().coerceIn(0, h - 1)
+        val y1 = (cy + rOuter).toInt().coerceIn(0, h - 1)
+        val rIn2 = rInner * rInner
+        val rOut2 = rOuter * rOuter
 
         val hsv = FloatArray(3)
-        var total = 0
-        var accent = 0
+        var ringTotal = 0
+        var ringAccent = 0
+        var diskTotal = 0
+        var diskAccent = 0
 
         var y = y0
         while (y <= y1) {
@@ -500,18 +518,25 @@ class OcrLayoutParser {
             while (x <= x1) {
                 val dx = x - cx
                 val dy = y - cy
-                if (dx * dx + dy * dy <= r2) {
-                    total++
+                val d2 = dx * dx + dy * dy
+                if (d2 <= rOut2) {
                     Color.colorToHSV(bitmap.getPixel(x, y), hsv)
-                    if (hsv[1] >= 0.35f && hsv[2] >= 0.30f) {
-                        accent++
+                    val isAccent = hsv[1] >= 0.35f && hsv[2] >= 0.30f
+                    diskTotal++
+                    if (isAccent) diskAccent++
+                    if (d2 >= rIn2) {
+                        ringTotal++
+                        if (isAccent) ringAccent++
                     }
                 }
                 x += 2
             }
             y += 2
         }
-        return if (total > 0) accent.toFloat() / total.toFloat() else 0f
+        if (ringTotal == 0 || diskTotal == 0) return false
+        val ringRatio = ringAccent.toFloat() / ringTotal.toFloat()
+        val diskRatio = diskAccent.toFloat() / diskTotal.toFloat()
+        return ringRatio >= 0.58f && diskRatio >= 0.50f
     }
 
     private fun isTrueText(s: String): Boolean {
@@ -526,6 +551,9 @@ class OcrLayoutParser {
 
     private fun buildStemSignature(rows: List<VisualRow>, screenWidth: Int): String {
         val optionRegex = Regex("^[(（\\[【]?\\s*([A-H])(?:[.、:：)）\\]】\\s]|$)")
+        val headerPrefixRegex = Regex(
+            "^\\d{1,3}\\s*[.、,，．]?\\s*[\\[【(（]?\\s*(?:单选|多选|判断|填空|简答|论述|计算|分析|名词解释|阅读|完形|主观|客观)[题]?\\s*[\\]】)）]?"
+        )
         val stemLines = mutableListOf<String>()
         for (row in rows) {
             val t = row.text.trim()
@@ -534,9 +562,24 @@ class OcrLayoutParser {
             }
             stemLines.add(t)
         }
-        val clean = stemLines.joinToString("")
+        val stripped = stemLines.joinToString("")
+            .replaceFirst(headerPrefixRegex, "")
             .replace(Regex("[\\s\\p{Punct}，。？！；：（）【】《》、]"), "")
-        return clean.take(24)
+        return stripped.take(48)
+    }
+
+    private fun extractOptionASignature(rows: List<VisualRow>, screenWidth: Int): String {
+        val optARegex = Regex("^[(（\\[【]?\\s*A(?:[.、:：)）\\]】\\s]|$)")
+        for (row in rows) {
+            val t = row.text.trim()
+            val match = optARegex.find(t)
+            if (match != null && row.firstLine.rect.left < screenWidth * 0.35f) {
+                val body = t.removePrefix(match.value)
+                    .replace(Regex("[\\s\\p{Punct}，。？！；：（）【】《》、]"), "")
+                return body.take(16)
+            }
+        }
+        return ""
     }
 
     private fun detectTypeHint(text: String): String = when {

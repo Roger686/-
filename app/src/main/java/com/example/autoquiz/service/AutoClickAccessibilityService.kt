@@ -8,7 +8,6 @@ import android.content.Context
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
-import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -145,29 +144,40 @@ class AutoClickAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isNodeEffectivelyEmpty(node: AccessibilityNodeInfo): Boolean {
+        if (node.isShowingHintText) return true
+        val rawTxt = node.text?.toString().orEmpty()
+        val txt = rawTxt
+            .replace(Regex("[\u200B-\u200D\uFEFF\u00A0\s]"), "")
+            .trim()
+        if (txt.isEmpty()) return true
+
+        val hint = node.hintText?.toString()
+            ?.replace(Regex("[\u200B-\u200D\uFEFF\u00A0\s]"), "")
+            ?.trim()
+            .orEmpty()
+        if (hint.isNotEmpty() && txt == hint) return true
+
+        val placeholderRegex = Regex(
+            "^(?:请输入.*|请填写.*|点击输入.*|在此输入.*|在这里输入.*|输入答案.*|输入内容.*|请作答.*|作答区.*|第[0-9一二三四五六七八九十]+空[:：]?|答[:：]?)$"
+        )
+        return placeholderRegex.matches(txt)
+    }
+
     fun hasFilledTextInRange(minY: Float, maxY: Float): Boolean {
         val root = rootInActiveWindow ?: return false
         val editableNodes = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
         collectEditableNodesInRange(root, minY, maxY, editableNodes)
         if (editableNodes.isEmpty()) return false
+        return editableNodes.all { (node, _) -> !isNodeEffectivelyEmpty(node) }
+    }
 
-        val placeholders = setOf("请输入", "请输入答案", "请填写", "在此输入", "输入答案", "请作答")
-        var filledCount = 0
-        for ((node, _) in editableNodes) {
-            val txt = node.text?.toString()?.trim().orEmpty()
-            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                node.hintText?.toString()?.trim().orEmpty()
-            } else {
-                ""
-            }
-            val isPlaceholder = txt.isEmpty() ||
-                (hint.isNotEmpty() && txt == hint) ||
-                placeholders.any { txt == it || txt.startsWith("请输入第") }
-            if (!isPlaceholder) {
-                filledCount++
-            }
-        }
-        return filledCount == editableNodes.size
+    fun hasEmptyEditableFieldInRange(minY: Float, maxY: Float): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val editableNodes = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        collectEditableNodesInRange(root, minY, maxY, editableNodes)
+        if (editableNodes.isEmpty()) return false
+        return editableNodes.any { (node, _) -> isNodeEffectivelyEmpty(node) }
     }
 
     suspend fun fillTextFields(

@@ -65,6 +65,11 @@ class FloatingControlService : Service() {
 
     private enum class LoopMode { NONE, SCROLL_DOWN, PAGE_NEXT }
 
+    private data class BatchApplyResult(
+        val summary: String,
+        val succeededIds: Set<String>
+    )
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var windowManager: WindowManager
     private lateinit var configStore: ConfigStore
@@ -526,10 +531,10 @@ class FloatingControlService : Service() {
                         val modeTag = if (config.enableVision) "识图" else "文本"
                         updateStatus("单步请求 ${targets.size} 题 ($modeTag)...")
                         val answers = llmClient.solveBatch(config, targets, if (config.enableVision) bitmap else null)
-                        val summary = applyBatchAnswers(acc, targets, answers)
+                        val batchRes = applyBatchAnswers(acc, targets, answers)
                         val skipHint = if (skipped.isNotEmpty()) " | 跳过已做:${skipped.joinToString(",")}" else ""
                         setIndicatorColor("#10B981")
-                        updateStatus("单步完成 · $summary$skipHint")
+                        updateStatus("单步完成 · ${batchRes.summary}$skipHint")
                     }
                 } else {
                     val firstBlock = parsed.blocks.firstOrNull()
@@ -654,11 +659,12 @@ class FloatingControlService : Service() {
                             targets,
                             if (config.enableVision) bitmap else null
                         )
-                        val summary = applyBatchAnswers(acc, targets, answers)
-                        handledBlocks.addAll(targets)
-                        answeredCount += targets.size
+                        val batchRes = applyBatchAnswers(acc, targets, answers)
+                        val succeededTargets = targets.filter { it.id.uppercase() in batchRes.succeededIds }
+                        handledBlocks.addAll(succeededTargets)
+                        answeredCount += succeededTargets.size
                         val skipNote = if (justSkippedLabels.isNotEmpty()) " 跳过:${justSkippedLabels.joinToString(",")}" else ""
-                        updateStatus("已答 $answeredCount / 跳 $skippedCount · $summary$skipNote")
+                        updateStatus("已答 $answeredCount / 跳 $skippedCount · ${batchRes.summary}$skipNote")
                         delay(420)
                     } else if (justSkippedLabels.isNotEmpty()) {
                         updateStatus("跳过已做：${justSkippedLabels.joinToString(",")} · 累计跳过 $skippedCount")
@@ -787,12 +793,12 @@ class FloatingControlService : Service() {
                             val handledInPhase1 = isBlockAlreadySolved(block, handledBlocks)
                             val isTextType = block.detectedTypeHint == "填空题" || block.detectedTypeHint == "简答题"
 
-                            // 1) 阶段一完全没遇到过的题 -> 必补答；
-                            // 2) 阶段一点过但视觉检测已确认生效且屏幕上 0 选项高亮（说明上次漏点）-> 补点一次；
-                            // 3) 填空/简答输入框依然为空 -> 补填一次。
+                            // 1) 阶段一未成功作答过的题 -> 必补答；
+                            // 2) 选择/判断题虽点过，但屏幕上无任何实心高亮选项（说明上次未点中）-> 补点一次；
+                            // 3) 填空/简答题若仍检测到明确空输入框 -> 补填一次。
                             val shouldRepair = !handledInPhase1 ||
-                                (visualDetectorConfirmed && !block.isVisuallyAnswered && !isTextType) ||
-                                isTextType
+                                (!isTextType && !block.isVisuallyAnswered && (visualDetectorConfirmed || answeredCount > 0)) ||
+                                (isTextType && acc.hasEmptyEditableFieldInRange(block.topY - 40f, block.bottomY + 260f))
 
                             if (shouldRepair) {
                                 missedTargets.add(block)
@@ -809,15 +815,16 @@ class FloatingControlService : Service() {
                                 missedTargets,
                                 if (config.enableVision) bitmap else null
                             )
-                            val summary = applyBatchAnswers(acc, missedTargets, answers)
+                            val batchRes = applyBatchAnswers(acc, missedTargets, answers)
                             auditedRetryBlocks.addAll(missedTargets)
-                            for (b in missedTargets) {
+                            val repairedBlocks = missedTargets.filter { it.id.uppercase() in batchRes.succeededIds }
+                            for (b in repairedBlocks) {
                                 if (!isBlockAlreadySolved(b, handledBlocks)) {
                                     handledBlocks.add(b)
                                 }
                             }
-                            repairedCount += missedTargets.size
-                            updateStatus("已补漏 $repairedCount 题 · $summary")
+                            repairedCount += repairedBlocks.size
+                            updateStatus("已补漏 $repairedCount 题 · ${batchRes.summary}")
                             delay(420)
                         } else {
                             updateStatus("回扫复查中 · 初答 $answeredCount / 跳 $skippedCount / 补漏 $repairedCount")
@@ -1065,9 +1072,10 @@ class FloatingControlService : Service() {
         acc: AutoClickAccessibilityService,
         blocks: List<QuestionBlock>,
         answers: List<AiAnswer>
-    ): String {
+    ): BatchApplyResult {
         val blockById = blocks.associateBy { it.id.uppercase() }
         val results = mutableListOf<String>()
+        val succeededIds = mutableSetOf<String>()
         val textCollector = mutableListOf<String>()
 
         for ((index, ai) in answers.withIndex()) {
@@ -1080,12 +1088,17 @@ class FloatingControlService : Service() {
                     for (ans in ai.safeChoices) {
                         val pt = resolveChoicePoint(ans, block.optionPoints)
                         if (pt != null) {
-                            acc.performTap(pt.x, pt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
-                            clicked.add(ans)
+                            val ok = acc.performTap(pt.x, pt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
+                            if (ok) clicked.add(ans)
                             delay(320)
                         }
                     }
-                    results.add("$qLabel:${clicked.joinToString("")}")
+                    if (clicked.isNotEmpty()) {
+                        succeededIds.add(block.id.uppercase())
+                        results.add("$qLabel:${clicked.joinToString("")}")
+                    } else {
+                        results.add("$qLabel:未点中")
+                    }
                 }
                 "fill_blank", "short_answer" -> {
                     val texts = ai.safeTexts
@@ -1099,6 +1112,9 @@ class FloatingControlService : Service() {
                         block.topY - 40f,
                         block.bottomY + 260f
                     )
+                    if (count > 0) {
+                        succeededIds.add(block.id.uppercase())
+                    }
                     results.add("$qLabel:填${count}空")
                 }
             }
@@ -1109,7 +1125,7 @@ class FloatingControlService : Service() {
             lastGeneratedTextAnswer = textCollector.joinToString("\n\n")
             copyBtn?.visibility = View.VISIBLE
         }
-        return results.joinToString(" ")
+        return BatchApplyResult(results.joinToString(" "), succeededIds)
     }
 
     private suspend fun captureWithoutOverlay(): Bitmap? {
@@ -1135,30 +1151,64 @@ class FloatingControlService : Service() {
         return bitmap
     }
 
+    /**
+     * 严格判定两道题是否为同一题（彻底避免不同题号、相似题干被误判为同一题而跳过）：
+     * 1) 若两题均识别出题号且题号不同 -> 绝对不是同一题；
+     * 2) 若题号相同且题型相同 -> 按顺序编辑距离核验题干（>=0.78）与选项 A（>=0.75）；
+     * 3) 若某题因题号滑出顶部而无题号 -> 严格要求题干长度 >=10、顺序编辑距离 >=0.90 且选项 A 匹配（>=0.80）。
+     */
     private fun isBlockAlreadySolved(block: QuestionBlock, solved: List<QuestionBlock>): Boolean {
         for (prev in solved) {
-            if (block.questionNumber != null && prev.questionNumber == block.questionNumber &&
-                block.detectedTypeHint == prev.detectedTypeHint
-            ) {
-                if (block.stemSignature.isBlank() || prev.stemSignature.isBlank()) return true
-                if (isSimilarStem(block.stemSignature, prev.stemSignature)) return true
+            val numA = block.questionNumber
+            val numB = prev.questionNumber
+
+            if (numA != null && numB != null) {
+                if (numA != numB) continue
+                if (block.detectedTypeHint != prev.detectedTypeHint) continue
+
+                val stemOk = block.stemSignature.isBlank() || prev.stemSignature.isBlank() ||
+                    levenshteinSimilarity(block.stemSignature, prev.stemSignature) >= 0.78f
+                val optAOk = block.optionASignature.length < 4 || prev.optionASignature.length < 4 ||
+                    levenshteinSimilarity(block.optionASignature, prev.optionASignature) >= 0.75f
+                if (stemOk && optAOk) return true
+                continue
             }
-            if (block.stemSignature.length >= 8 && prev.stemSignature.length >= 8 &&
-                isSimilarStem(block.stemSignature, prev.stemSignature)
-            ) {
-                return true
+
+            if (block.stemSignature.length >= 10 && prev.stemSignature.length >= 10) {
+                val stemSim = levenshteinSimilarity(block.stemSignature, prev.stemSignature)
+                if (stemSim >= 0.90f) {
+                    val optAOk = block.optionASignature.length < 4 || prev.optionASignature.length < 4 ||
+                        levenshteinSimilarity(block.optionASignature, prev.optionASignature) >= 0.80f
+                    if (optAOk) return true
+                }
             }
         }
         return false
     }
 
-    private fun isSimilarStem(a: String, b: String): Boolean {
-        if (a == b) return true
-        val setA = a.toSet()
-        val setB = b.toSet()
-        if (setA.isEmpty() || setB.isEmpty()) return false
-        val overlap = setA.intersect(setB).size.toFloat()
-        return (overlap / maxOf(setA.size, setB.size)) >= 0.65f
+    private fun levenshteinSimilarity(a: String, b: String): Float {
+        if (a == b) return 1f
+        if (a.isEmpty() || b.isEmpty()) return 0f
+        val n = a.length
+        val m = b.length
+        var prev = IntArray(m + 1) { it }
+        var curr = IntArray(m + 1)
+        for (i in 1..n) {
+            curr[0] = i
+            val ca = a[i - 1]
+            for (j in 1..m) {
+                val cost = if (ca == b[j - 1]) 0 else 1
+                curr[j] = minOf(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return 1f - (prev[m].toFloat() / maxOf(n, m).toFloat())
     }
 
     private fun resolveChoicePoint(ans: String, map: Map<String, PointF>): PointF? {
