@@ -45,71 +45,90 @@ class AutoClickAccessibilityService : AccessibilityService() {
         val path = Path().apply { moveTo(offsetX, offsetY) }
         val duration = Random.nextLong(65L, 115L)
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
             .build()
 
         return dispatchSingleGesture(gesture)
     }
 
     /**
-     * 无惯性精准滚屏（彻底消除普通快滑导致的惯性翻过头、跳题问题）：
-     * - scrollDownContent = true ：浏览下方新题目（手指从下往上缓慢拖动 dyPx 像素）
-     * - scrollDownContent = false：回扫上方已过题目（手指从上往下缓慢拖动 dyPx 像素）
-     * 拖动结束后手指在终点静止停顿 holdMs（160ms）再抬起，清空 Android VelocityTracker 速度，实现“拖多少滚多少”。
+     * 稳定低惯性单笔画精准滚屏：
+     * - 采用标准单笔画 StrokeDescription（兼容所有 Android 版本与 WebView，杜绝两段续接手势被系统取消）；
+     * - 按设备屏幕密度将拖动速度控制在约 210 dp/s，抬手惯性滑行仅约 12~15 dp（不足 2% 屏高），稳定滚屏且不翻过头；
+     * - 若主触摸列偶发被取消，自动偏移 X 坐标重试一次。
      */
     suspend fun performPrecisionScroll(
         screenWidth: Int,
         screenHeight: Int,
         dyPx: Float,
         scrollDownContent: Boolean,
-        dragDurationMs: Long = 560L,
-        holdMs: Long = 160L
+        targetSpeedDpPerSec: Float = 210f
     ): Boolean {
-        val safeMaxDy = screenHeight * 0.56f
-        val clampedDy = abs(dyPx).coerceIn(screenHeight * 0.14f, safeMaxDy)
-        val cx = screenWidth * 0.46f + Random.nextInt(-10, 11)
-        val endX = cx + Random.nextInt(-4, 5)
+        val density = resources.displayMetrics.density.coerceAtLeast(1.5f)
+        val safeMaxDy = screenHeight * 0.48f
+        val clampedDy = abs(dyPx).coerceIn(screenHeight * 0.16f, safeMaxDy)
+        val dyDp = clampedDy / density
+        val durationMs = ((dyDp / targetSpeedDpPerSec) * 1000f).toLong().coerceIn(720L, 1550L)
+
+        val ok = dispatchLinearDrag(
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            clampedDy = clampedDy,
+            scrollDownContent = scrollDownContent,
+            xRatio = 0.48f,
+            durationMs = durationMs
+        )
+        if (ok) return true
+
+        delay(180)
+        return dispatchLinearDrag(
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            clampedDy = clampedDy,
+            scrollDownContent = scrollDownContent,
+            xRatio = 0.62f,
+            durationMs = durationMs
+        )
+    }
+
+    private suspend fun dispatchLinearDrag(
+        screenWidth: Int,
+        screenHeight: Int,
+        clampedDy: Float,
+        scrollDownContent: Boolean,
+        xRatio: Float,
+        durationMs: Long
+    ): Boolean {
+        val cx = (screenWidth * xRatio + Random.nextInt(-8, 9)).coerceIn(40f, screenWidth - 40f)
+        val endX = (cx + Random.nextInt(-3, 4)).coerceIn(40f, screenWidth - 40f)
 
         val startY: Float
         val endY: Float
         if (scrollDownContent) {
-            // 手指从下往上拖，看下面的题
-            startY = (screenHeight * 0.78f).coerceAtMost(screenHeight - 120f)
-            endY = (startY - clampedDy).coerceAtLeast(screenHeight * 0.16f)
+            startY = (screenHeight * 0.76f).coerceAtMost(screenHeight - 140f)
+            endY = (startY - clampedDy).coerceAtLeast(screenHeight * 0.18f)
         } else {
-            // 手指从上往下拖，回扫上面的题
-            startY = (screenHeight * 0.24f).coerceAtLeast(160f)
-            endY = (startY + clampedDy).coerceAtMost(screenHeight * 0.84f)
+            startY = (screenHeight * 0.25f).coerceAtLeast(180f)
+            endY = (startY + clampedDy).coerceAtMost(screenHeight * 0.82f)
         }
 
-        val movePath = Path().apply {
+        val path = Path().apply {
             moveTo(cx, startY)
             lineTo(endX, endY)
         }
-        val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, dragDurationMs, true)
-        val moveGesture = GestureDescription.Builder().addStroke(moveStroke).build()
-
-        val moved = dispatchSingleGesture(moveGesture)
-        if (!moved) return false
-
-        // 终点静止停顿 160ms 后抬手，彻底消除惯性 Fling
-        val holdPath = Path().apply {
-            moveTo(endX, endY)
-        }
-        val holdStroke = moveStroke.continueStroke(holdPath, 0L, holdMs, false)
-        val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
-        return dispatchSingleGesture(holdGesture)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchSingleGesture(gesture)
     }
 
     suspend fun performSwipeUp(
         screenWidth: Int,
         screenHeight: Int,
         startRatio: Float = 0.72f,
-        endRatio: Float = 0.30f,
-        durationMs: Long = 520L
+        endRatio: Float = 0.34f
     ): Boolean {
         val dy = screenHeight * (startRatio - endRatio)
-        return performPrecisionScroll(screenWidth, screenHeight, dy, scrollDownContent = true, dragDurationMs = durationMs)
+        return performPrecisionScroll(screenWidth, screenHeight, dy, scrollDownContent = true)
     }
 
     private suspend fun dispatchSingleGesture(gesture: GestureDescription): Boolean {
@@ -126,9 +145,6 @@ class AutoClickAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * 检查指定 Y 区间内的填空/简答输入框是否已经填写了有效内容（排除 hint 占位提示词）。
-     */
     fun hasFilledTextInRange(minY: Float, maxY: Float): Boolean {
         val root = rootInActiveWindow ?: return false
         val editableNodes = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
@@ -215,14 +231,10 @@ class AutoClickAccessibilityService : AccessibilityService() {
         return filledCount
     }
 
-    /**
-     * 通过无障碍节点树直接查找「下一题」按钮坐标（双保险：兼容原生按钮与 WebView DOM 节点，绝不误触答题卡/上一题）。
-     */
     fun findNextButtonPoint(screenWidth: Int, screenHeight: Int): PointF? {
         val root = rootInActiveWindow ?: return null
         val candidates = mutableListOf<Rect>()
         collectNextButtonRects(root, screenWidth, screenHeight, candidates)
-        // 优先取最靠右且最靠下的候选节点
         val best = candidates.maxWithOrNull(compareBy<Rect>({ it.centerX() }, { it.centerY() })) ?: return null
         return PointF(best.exactCenterX(), best.exactCenterY())
     }

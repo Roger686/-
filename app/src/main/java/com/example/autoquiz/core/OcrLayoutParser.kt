@@ -51,7 +51,9 @@ class OcrLayoutParser {
                 val t = normalizeCircledLetters(line.text.trim())
                 if (box.centerY() !in topCutoff..bottomCutoff || t.isBlank()) continue
                 if (t == "写笔记") continue
-                if (box.centerY() < height * 0.11f && (t == "章节" || t == "讨论" || t == "返回")) continue
+                if (box.centerY() < height * 0.105f &&
+                    (t == "章节" || t == "讨论" || t == "返回" || t.startsWith("作业") || t.startsWith("考试"))
+                ) continue
 
                 val elems = line.elements.mapNotNull { el ->
                     val eb = el.boundingBox ?: return@mapNotNull null
@@ -78,9 +80,7 @@ class OcrLayoutParser {
         for (row in rows) {
             val rowText = row.text.trim()
 
-            // 放宽垂直范围至 0.25H 以上（短题目的导航栏会紧跟选项 D 出现在 0.50H~0.60H 附近，不能用 0.65H 截断）
             if (row.centerY > height * 0.25f) {
-                // 逐个 OCR 文本行精细扫描，绝不拿整行首元素（<上一题 / 答题卡）当“下一题”坐标
                 val matchedNext = findNextButtonPointInRow(row, width)
                 if (matchedNext != null) {
                     nextBtn = matchedNext
@@ -114,7 +114,6 @@ class OcrLayoutParser {
                     }
                 }
 
-                // 如果整行都是导航栏（<上一题 / 3/9 / 答题卡 / 下一题> / 提交），剔除出题干内容
                 if (isNavRow && isPureNavRow(rowText, row.lines)) {
                     continue
                 }
@@ -123,18 +122,17 @@ class OcrLayoutParser {
             contentRows.add(row)
         }
 
-        // 若 OCR 漏识了右侧“下一题 >”，但已清晰识别出同一导航栏的“<上一题”和“答题卡”，
-        // 且进度表明未到最后一题（如 3/9）且无提交按钮，则按学习通对称布局推算右侧“下一题”安全点击点
-        if (nextBtn == null && !hasSubmitBtn && cardBtnRect != null && prevBtnRect != null) {
-            val notLast = (progressCurrent == null || progressTotal == null || progressCurrent < progressTotal)
-            if (notLast && abs(cardBtnRect.centerY() - prevBtnRect.centerY()) < height * 0.08f) {
+        val notLast = (progressCurrent == null || progressTotal == null || progressCurrent < progressTotal)
+        if (nextBtn == null && !hasSubmitBtn && cardBtnRect != null && notLast) {
+            if (prevBtnRect != null && abs(cardBtnRect.centerY() - prevBtnRect.centerY()) < height * 0.08f) {
                 val navY = prevBtnRect.exactCenterY()
                 val symX = (width - prevBtnRect.exactCenterX()).coerceIn(width * 0.74f, width * 0.88f)
                 nextBtn = PointF(symX, navY)
+            } else if (progressCurrent != null && progressTotal != null && progressCurrent < progressTotal) {
+                nextBtn = PointF(width * 0.83f, (cardBtnRect.exactCenterY() - height * 0.008f).coerceAtLeast(height * 0.25f))
             }
         }
 
-        // 二次安全校验：绝不允许 nextBtn 落到“答题卡”或“上一题”区域内
         if (nextBtn != null) {
             val inCard = cardBtnRect != null &&
                 nextBtn.x in (cardBtnRect.left - width * 0.06f)..(cardBtnRect.right + width * 0.06f) &&
@@ -143,10 +141,9 @@ class OcrLayoutParser {
                 nextBtn.x <= prevBtnRect.right + width * 0.04f &&
                 abs(nextBtn.y - prevBtnRect.exactCenterY()) < height * 0.05f
             if (inCard || inPrev) {
-                // 若异常落在左/中区域，但导航栏确实存在且未到尾题，修正到右侧区域，否则置空避免误点
-                val notLast = (progressCurrent == null || progressTotal == null || progressCurrent < progressTotal)
-                nextBtn = if (!hasSubmitBtn && notLast && prevBtnRect != null) {
-                    PointF((width * 0.83f), prevBtnRect.exactCenterY())
+                nextBtn = if (!hasSubmitBtn && notLast && (prevBtnRect != null || cardBtnRect != null)) {
+                    val safeY = prevBtnRect?.exactCenterY() ?: cardBtnRect!!.exactCenterY()
+                    PointF(width * 0.83f, safeY)
                 } else {
                     null
                 }
@@ -160,7 +157,7 @@ class OcrLayoutParser {
         val flatInputs = mutableListOf<PointF>()
         extractOptionsAndInputs(bitmap, contentRows, width, flatOptions, flatSelected, flatInputs)
 
-        val blocks = buildQuestionBlocks(bitmap, contentRows, width, height, hasBottomAnchor)
+        val blocks = buildQuestionBlocks(bitmap, contentRows, width, height)
         val overallTypeHint = detectTypeHint(fullText)
 
         return ParsedScreen(
@@ -179,12 +176,6 @@ class OcrLayoutParser {
         )
     }
 
-    /**
-     * 在导航行内精准定位“下一题”的坐标：
-     * 1) 优先找独立的只包含“下一题”的 OcrLine，取其中心点；
-     * 2) 若 ML Kit 把“答题卡 下一题>”合并成了同一 OcrLine，则从 line.elements 中精准提取“下一题”子框；
-     * 3) 若元素也被粘连，则取该合并框的最右侧区域（避开左侧的“上一题”和中间的“答题卡”）。
-     */
     private fun findNextButtonPointInRow(row: VisualRow, screenWidth: Int): PointF? {
         for (line in row.lines.asReversed()) {
             val lt = line.text.trim()
@@ -195,13 +186,11 @@ class OcrLayoutParser {
                 return line.center
             }
 
-            // 合并行：在 elements 中找精准的“下一题”元素子框
             val matchedElemRects = mutableListOf<Rect>()
             for (el in line.elements) {
                 if (nextBtnRegex.containsMatchIn(el.text) ||
                     el.text == "下" || el.text == "一" || el.text == "题" || el.text == "題" || el.text == ">"
                 ) {
-                    // 只取靠右的字符，排除“上一题”里的“一”“题”
                     if (el.rect.centerX() > screenWidth * 0.55f) {
                         matchedElemRects.add(el.rect)
                     }
@@ -215,7 +204,6 @@ class OcrLayoutParser {
                 return PointF((minL + maxR) / 2f, (minT + maxB) / 2f)
             }
 
-            // 兜底：取合并框最右侧 15% 处，远离中间的答题卡
             val safeX = (line.rect.right - screenWidth * 0.08f)
                 .coerceIn(screenWidth * 0.72f, screenWidth * 0.90f)
             return PointF(safeX, line.rect.exactCenterY())
@@ -229,7 +217,6 @@ class OcrLayoutParser {
     }
 
     private fun isPureNavRow(rowText: String, lines: List<OcrLine>): Boolean {
-        // 避免误删题干里恰好提到“下一题”的长句
         if (rowText.length > 26) return false
         return lines.all { line ->
             val lt = line.text.trim()
@@ -280,13 +267,12 @@ class OcrLayoutParser {
         bitmap: Bitmap,
         rows: List<VisualRow>,
         width: Int,
-        height: Int,
-        hasBottomAnchor: Boolean
+        height: Int
     ): List<QuestionBlock> {
         if (rows.isEmpty()) return emptyList()
 
         val strongHeaderRegex = Regex(
-            "^(\\d{1,3})\\s*[.、,，．]?\\s*[\\[【(（]\\s*(单选|多选|判断|填空|简答|论述|计算|分析|名词解释|阅读|完形|主观|客观)"
+            "^(\\d{1,3})\\s*[.、,，．]?\\s*[\\[【(（]?\\s*(单选|多选|判断|填空|简答|论述|计算|分析|名词解释|阅读|完形|主观|客观)"
         )
         val generalHeaderRegex = Regex("^(\\d{1,3})\\s*[.、．]\\s*(?!\\d)([^\\s].{2,})")
 
@@ -374,7 +360,6 @@ class OcrLayoutParser {
                 if (isChoice) opts.size >= 2 else true
             } else {
                 when {
-                    hasBottomAnchor -> if (isChoice) opts.size >= 2 else true
                     typeHint == "判断题" -> {
                         ((opts.containsKey("正确") && opts.containsKey("错误")) || opts.size >= 2) &&
                             bottomY < height * 0.91f

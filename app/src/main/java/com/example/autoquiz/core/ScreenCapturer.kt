@@ -31,16 +31,11 @@ class ScreenCapturer {
         onStopped: () -> Unit = {}
     ) {
         release()
-        mediaProjection = projection
-        isActive = true
-
         val thread = HandlerThread("ScreenCaptureThread").apply { start() }
-        handlerThread = thread
         val handler = Handler(thread.looper)
 
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                isActive = false
                 release()
                 onStopped()
             }
@@ -93,8 +88,7 @@ class ScreenCapturer {
             }
         }, handler)
 
-        imageReader = reader
-        virtualDisplay = projection.createVirtualDisplay(
+        val display = projection.createVirtualDisplay(
             "AutoQuizDisplay",
             width,
             height,
@@ -104,6 +98,14 @@ class ScreenCapturer {
             null,
             handler
         )
+
+        synchronized(lock) {
+            mediaProjection = projection
+            handlerThread = thread
+            imageReader = reader
+            virtualDisplay = display
+            isActive = true
+        }
     }
 
     fun beginCaptureWindow() {
@@ -124,21 +126,31 @@ class ScreenCapturer {
     }
 
     fun release() {
-        isActive = false
+        val displayToRelease: VirtualDisplay?
+        val readerToClose: ImageReader?
+        val projToStop: MediaProjection?
+        val threadToQuit: HandlerThread?
+
         synchronized(lock) {
+            isActive = false
             capturing = false
             capturedBitmap?.recycle()
             capturedBitmap = null
+
+            displayToRelease = virtualDisplay
+            virtualDisplay = null
+            readerToClose = imageReader
+            imageReader = null
+            projToStop = mediaProjection
+            mediaProjection = null
+            threadToQuit = handlerThread
+            handlerThread = null
         }
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
-        runCatching { imageReader?.close() }
-        imageReader = null
-        val proj = mediaProjection
-        mediaProjection = null
-        runCatching { proj?.stop() }
-        runCatching { handlerThread?.quitSafely() }
-        handlerThread = null
+
+        runCatching { displayToRelease?.release() }
+        runCatching { readerToClose?.setOnImageAvailableListener(null, null) }
+        runCatching { readerToClose?.close() }
+        runCatching { projToStop?.stop() }
+        runCatching { threadToQuit?.quitSafely() }
     }
 }

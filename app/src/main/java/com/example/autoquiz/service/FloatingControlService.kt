@@ -585,6 +585,7 @@ class FloatingControlService : Service() {
 
             var lastFullText = ""
             var staleScrollCount = 0
+            var phase1ScrollCount = 0
             var phase1Failed = false
 
             // ==================== 阶段一：向下自适应滚屏作答 ====================
@@ -608,7 +609,7 @@ class FloatingControlService : Service() {
                         staleScrollCount = 0
                     }
 
-                    val atBottom = parsed.hasBottomAnchor || staleScrollCount >= 1
+                    val atBottom = staleScrollCount >= 1
                     val targets = mutableListOf<QuestionBlock>()
                     val pendingIncomplete = mutableListOf<QuestionBlock>()
                     val justSkippedLabels = mutableListOf<String>()
@@ -664,7 +665,6 @@ class FloatingControlService : Service() {
                         delay(260)
                     }
 
-                    // 判断是否到达底部结束阶段一
                     val reachedEnd = staleScrollCount >= 2 ||
                         (parsed.hasBottomAnchor && pendingIncomplete.isEmpty() && targets.isEmpty() && staleScrollCount >= 1)
 
@@ -672,20 +672,35 @@ class FloatingControlService : Service() {
                         phase1Done = true
                     } else {
                         lastFullText = parsed.fullText
-                        // 动态计算下一段无惯性滚动像素距离，彻底避免长短题混排时翻过头
                         val dyPx = computeAdaptiveDownScrollPx(
                             parsed = parsed,
                             pendingIncomplete = pendingIncomplete
                         )
-                        acc.performPrecisionScroll(
+                        val scrolled = acc.performPrecisionScroll(
                             screenWidth = realScreenWidth,
                             screenHeight = realScreenHeight,
                             dyPx = dyPx,
-                            scrollDownContent = true,
-                            dragDurationMs = 560L,
-                            holdMs = 160L
+                            scrollDownContent = true
                         )
-                        delay(780)
+                        if (!scrolled) {
+                            updateStatus("滚动手势被系统拦截，偏移重试中...")
+                            delay(420)
+                            val retried = acc.performPrecisionScroll(
+                                screenWidth = realScreenWidth,
+                                screenHeight = realScreenHeight,
+                                dyPx = dyPx,
+                                scrollDownContent = true,
+                                targetSpeedDpPerSec = 240f
+                            )
+                            if (!retried) {
+                                updateStatus("滚动手势失败，请检查无障碍服务是否正常")
+                                setIndicatorColor("#EF4444")
+                                phase1Failed = true
+                                break
+                            }
+                        }
+                        phase1ScrollCount++
+                        delay(700)
                     }
                 } catch (e: Exception) {
                     updateStatus("滚屏异常：${e.message?.take(60)}")
@@ -705,27 +720,28 @@ class FloatingControlService : Service() {
             }
 
             // ==================== 阶段二：全卷向上回扫查漏补缺 ====================
-            if (config.auditAfterFinish) {
+            if (config.auditAfterFinish && phase1ScrollCount > 0) {
                 setIndicatorColor("#8B5CF6")
                 updateStatus("初轮完毕(答 $answeredCount / 跳 $skippedCount)，开始向上回扫查漏...")
-                delay(550)
+                delay(500)
 
                 val auditedRetryBlocks = mutableListOf<QuestionBlock>()
-                var lastAuditText = ""
+                var lastAuditText = lastFullText
                 var staleTopCount = 0
                 var auditFailed = false
 
                 while (isActive && activeLoopMode == LoopMode.SCROLL_DOWN) {
-                    // 每次向上回滚约 42% 屏高（无惯性），确保每一题在视口内完整露出
-                    acc.performPrecisionScroll(
+                    val scrolledUp = acc.performPrecisionScroll(
                         screenWidth = realScreenWidth,
                         screenHeight = realScreenHeight,
-                        dyPx = realScreenHeight * 0.42f,
-                        scrollDownContent = false,
-                        dragDurationMs = 540L,
-                        holdMs = 160L
+                        dyPx = realScreenHeight * 0.40f,
+                        scrollDownContent = false
                     )
-                    delay(760)
+                    if (!scrolledUp) {
+                        updateStatus("回扫手势被中断，已结束复查")
+                        break
+                    }
+                    delay(680)
 
                     val bitmap = captureWithoutOverlay()
                     if (bitmap == null) {
@@ -860,16 +876,15 @@ class FloatingControlService : Service() {
         val firstPending = pendingIncomplete.firstOrNull()
         if (firstPending != null) {
             return if (firstPending.topY <= h * 0.25f) {
-                // 超长题顶部已在屏幕上方，温和滚动 28% 屏高露出下方选项
                 h * 0.28f
             } else {
-                (firstPending.topY - safeTopAnchor).coerceIn(h * 0.18f, h * 0.46f)
+                (firstPending.topY - safeTopAnchor).coerceIn(h * 0.18f, h * 0.42f)
             }
         }
 
         val lastBlock = parsed.blocks.lastOrNull()
         if (lastBlock != null) {
-            return (lastBlock.bottomY - h * 0.16f).coerceIn(h * 0.20f, h * 0.44f)
+            return (lastBlock.bottomY - h * 0.18f).coerceIn(h * 0.20f, h * 0.40f)
         }
 
         return h * 0.34f
@@ -968,10 +983,8 @@ class FloatingControlService : Service() {
             acc.performPrecisionScroll(
                 screenWidth = realScreenWidth,
                 screenHeight = realScreenHeight,
-                dyPx = realScreenHeight * 0.42f,
-                scrollDownContent = true,
-                dragDurationMs = 520L,
-                holdMs = 150L
+                dyPx = realScreenHeight * 0.38f,
+                scrollDownContent = true
             )
             delay(700)
             nextPt = acc.findNextButtonPoint(realScreenWidth, realScreenHeight)
@@ -1016,10 +1029,10 @@ class FloatingControlService : Service() {
         val ai = llmClient.solve(config, parsed, if (config.enableVision) bitmap else null)
         copyBtn?.visibility = View.GONE
 
-        when (ai.question_type) {
+        when (ai.safeType) {
             "single", "multiple", "judge" -> {
                 val clicked = mutableListOf<String>()
-                for (ans in ai.choice_answers) {
+                for (ans in ai.safeChoices) {
                     val pt = resolveChoicePoint(ans, parsed.optionPoints)
                     if (pt != null) {
                         acc.performTap(pt.x, pt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
@@ -1027,14 +1040,15 @@ class FloatingControlService : Service() {
                         delay(350)
                     }
                 }
-                updateStatus("已选 ${clicked.joinToString(",")} · ${ai.brief_reason}")
+                updateStatus("已选 ${clicked.joinToString(",")} · ${ai.safeReason}")
             }
             "fill_blank", "short_answer" -> {
-                lastGeneratedTextAnswer = ai.text_answers.joinToString("\n")
+                val texts = ai.safeTexts
+                lastGeneratedTextAnswer = texts.joinToString("\n")
                 copyBtn?.visibility = View.VISIBLE
-                val count = acc.fillTextFields(ai.text_answers, parsed.inputFallbackPoints)
+                val count = acc.fillTextFields(texts, parsed.inputFallbackPoints)
                 if (count > 0) {
-                    updateStatus("已自动填入 ${count} 处 · ${ai.brief_reason}")
+                    updateStatus("已自动填入 ${count} 处 · ${ai.safeReason}")
                 } else {
                     updateStatus("未定位到输入框，请点下方「复制」手动粘贴")
                 }
@@ -1057,13 +1071,13 @@ class FloatingControlService : Service() {
         val textCollector = mutableListOf<String>()
 
         for ((index, ai) in answers.withIndex()) {
-            val block = blockById[ai.id.uppercase()] ?: blocks.getOrNull(index) ?: continue
+            val block = blockById[ai.safeId.uppercase()] ?: blocks.getOrNull(index) ?: continue
             val qLabel = block.questionNumber?.let { "${it}题" } ?: block.id
 
-            when (ai.question_type) {
+            when (ai.safeType) {
                 "single", "multiple", "judge" -> {
                     val clicked = mutableListOf<String>()
-                    for (ans in ai.choice_answers) {
+                    for (ans in ai.safeChoices) {
                         val pt = resolveChoicePoint(ans, block.optionPoints)
                         if (pt != null) {
                             acc.performTap(pt.x, pt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
@@ -1074,12 +1088,13 @@ class FloatingControlService : Service() {
                     results.add("$qLabel:${clicked.joinToString("")}")
                 }
                 "fill_blank", "short_answer" -> {
-                    val joined = ai.text_answers.joinToString("\n")
+                    val texts = ai.safeTexts
+                    val joined = texts.joinToString("\n")
                     if (joined.isNotBlank()) {
                         textCollector.add("[$qLabel]\n$joined")
                     }
                     val count = acc.fillTextFieldsInRange(
-                        ai.text_answers,
+                        texts,
                         block.inputFallbackPoints,
                         block.topY - 40f,
                         block.bottomY + 260f
@@ -1099,8 +1114,9 @@ class FloatingControlService : Service() {
 
     private suspend fun captureWithoutOverlay(): Bitmap? {
         if (!capturer.isActive) return null
-        capturer.beginCaptureWindow()
         floatingContainer?.visibility = View.INVISIBLE
+        floatingContainer?.invalidate()
+        capturer.beginCaptureWindow()
         delay(200)
         var bitmap = capturer.endCaptureWindow()
 

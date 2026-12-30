@@ -227,10 +227,10 @@ class LlmClient {
         if (objStart != -1 && objEnd > objStart) {
             val slice = cleaned.substring(objStart, objEnd + 1)
             val batch = runCatching { gson.fromJson(slice, BatchAiAnswer::class.java) }.getOrNull()
-            if (batch != null && batch.items.isNotEmpty()) return batch.items
+            if (batch != null && batch.safeItems.isNotEmpty()) return batch.safeItems
 
             val single = runCatching { gson.fromJson(slice, AiAnswer::class.java) }.getOrNull()
-            if (single != null && (single.choice_answers.isNotEmpty() || single.text_answers.isNotEmpty())) {
+            if (single != null && (single.safeChoices.isNotEmpty() || single.safeTexts.isNotEmpty())) {
                 return listOf(single)
             }
         }

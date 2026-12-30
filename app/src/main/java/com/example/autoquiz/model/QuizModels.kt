@@ -58,13 +58,21 @@ data class ParsedScreen(
 )
 
 data class AiAnswer(
-    val id: String = "Q1",
-    val question_type: String = "single",
-    val choice_answers: List<String> = emptyList(),
-    val text_answers: List<String> = emptyList(),
-    val brief_reason: String = ""
-)
+    val id: String? = "Q1",
+    val question_type: String? = "single",
+    val choice_answers: List<String>? = null,
+    val text_answers: List<String>? = null,
+    val brief_reason: String? = null
+) {
+    val safeId: String get() = id?.trim().takeUnless { it.isNullOrEmpty() } ?: "Q1"
+    val safeType: String get() = question_type?.trim()?.lowercase().takeUnless { it.isNullOrEmpty() } ?: "single"
+    val safeChoices: List<String> get() = choice_answers.orEmpty().mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+    val safeTexts: List<String> get() = text_answers.orEmpty().mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+    val safeReason: String get() = brief_reason?.trim().orEmpty()
+}
 
 data class BatchAiAnswer(
-    val items: List<AiAnswer> = emptyList()
-)
+    val items: List<AiAnswer>? = null
+) {
+    val safeItems: List<AiAnswer> get() = items.orEmpty()
+}
