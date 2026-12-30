@@ -148,12 +148,12 @@ class AutoClickAccessibilityService : AccessibilityService() {
         if (node.isShowingHintText) return true
         val rawTxt = node.text?.toString().orEmpty()
         val txt = rawTxt
-            .replace(Regex("[\u200B-\u200D\uFEFF\u00A0\s]"), "")
+            .replace(Regex("[\u200B-\u200D\uFEFF\u00A0\\s]"), "")
             .trim()
         if (txt.isEmpty()) return true
 
         val hint = node.hintText?.toString()
-            ?.replace(Regex("[\u200B-\u200D\uFEFF\u00A0\s]"), "")
+            ?.replace(Regex("[\u200B-\u200D\uFEFF\u00A0\\s]"), "")
             ?.trim()
             .orEmpty()
         if (hint.isNotEmpty() && txt == hint) return true
