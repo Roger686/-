@@ -8,21 +8,31 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
-import kotlinx.coroutines.delay
 
 class ScreenCapturer {
+    private val lock = Any()
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var handlerThread: HandlerThread? = null
-    private var screenWidth = 1080
-    private var screenHeight = 2400
 
-    fun start(projection: MediaProjection, width: Int, height: Int, dpi: Int) {
+    private var capturing = false
+    private var capturedBitmap: Bitmap? = null
+
+    @Volatile
+    var isActive: Boolean = false
+        private set
+
+    fun start(
+        projection: MediaProjection,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        onStopped: () -> Unit = {}
+    ) {
         release()
-        screenWidth = width
-        screenHeight = height
         mediaProjection = projection
+        isActive = true
 
         val thread = HandlerThread("ScreenCaptureThread").apply { start() }
         handlerThread = thread
@@ -30,61 +40,105 @@ class ScreenCapturer {
 
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                isActive = false
                 release()
+                onStopped()
             }
         }, handler)
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        reader.setOnImageAvailableListener({ r ->
+            val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            val shouldConvert = synchronized(lock) { capturing }
+            if (!shouldConvert) {
+                image.close()
+                return@setOnImageAvailableListener
+            }
+            val bmp = try {
+                val imgW = image.width
+                val imgH = image.height
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                if (pixelStride <= 0 || imgW <= 0 || imgH <= 0) {
+                    null
+                } else {
+                    val rowPadding = rowStride - pixelStride * imgW
+                    val rawBitmap = Bitmap.createBitmap(
+                        imgW + rowPadding / pixelStride,
+                        imgH,
+                        Bitmap.Config.ARGB_8888
+                    )
+                    rawBitmap.copyPixelsFromBuffer(buffer)
+                    val cleanBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, imgW, imgH)
+                    if (cleanBitmap != rawBitmap) rawBitmap.recycle()
+                    cleanBitmap
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                image.close()
+            }
+
+            if (bmp != null) {
+                synchronized(lock) {
+                    if (capturing) {
+                        capturedBitmap?.recycle()
+                        capturedBitmap = bmp
+                    } else {
+                        bmp.recycle()
+                    }
+                }
+            }
+        }, handler)
+
+        imageReader = reader
         virtualDisplay = projection.createVirtualDisplay(
             "AutoQuizDisplay",
             width,
             height,
             dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
+            reader.surface,
             null,
             handler
         )
     }
 
-    suspend fun captureFrame(): Bitmap? {
-        val reader = imageReader ?: return null
-        for (attempt in 0 until 6) {
-            val image = reader.acquireLatestImage()
-            if (image != null) {
-                return try {
-                    val plane = image.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * screenWidth
-
-                    val rawBitmap = Bitmap.createBitmap(
-                        screenWidth + rowPadding / pixelStride,
-                        screenHeight,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    rawBitmap.copyPixelsFromBuffer(buffer)
-                    val cleanBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, screenWidth, screenHeight)
-                    if (cleanBitmap != rawBitmap) rawBitmap.recycle()
-                    cleanBitmap
-                } finally {
-                    image.close()
-                }
-            }
-            delay(80)
+    fun beginCaptureWindow() {
+        synchronized(lock) {
+            capturedBitmap?.recycle()
+            capturedBitmap = null
+            capturing = true
         }
-        return null
+    }
+
+    fun endCaptureWindow(): Bitmap? {
+        synchronized(lock) {
+            capturing = false
+            val bmp = capturedBitmap
+            capturedBitmap = null
+            return bmp
+        }
     }
 
     fun release() {
-        virtualDisplay?.release()
+        isActive = false
+        synchronized(lock) {
+            capturing = false
+            capturedBitmap?.recycle()
+            capturedBitmap = null
+        }
+        runCatching { virtualDisplay?.release() }
         virtualDisplay = null
-        imageReader?.close()
+        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
+        runCatching { imageReader?.close() }
         imageReader = null
-        mediaProjection?.stop()
+        val proj = mediaProjection
         mediaProjection = null
-        handlerThread?.quitSafely()
+        runCatching { proj?.stop() }
+        runCatching { handlerThread?.quitSafely() }
         handlerThread = null
     }
 }

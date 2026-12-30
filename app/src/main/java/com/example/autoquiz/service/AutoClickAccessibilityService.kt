@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
 import android.graphics.PointF
+import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -36,9 +37,9 @@ class AutoClickAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    suspend fun performTap(x: Float, y: Float): Boolean {
-        val offsetX = (x + Random.nextInt(-8, 9)).coerceAtLeast(1f)
-        val offsetY = (y + Random.nextInt(-8, 9)).coerceAtLeast(1f)
+    suspend fun performTap(x: Float, y: Float, maxW: Float = 10000f, maxH: Float = 10000f): Boolean {
+        val offsetX = (x + Random.nextInt(-6, 7)).coerceIn(2f, (maxW - 2f).coerceAtLeast(2f))
+        val offsetY = (y + Random.nextInt(-6, 7)).coerceIn(2f, (maxH - 2f).coerceAtLeast(2f))
         val path = Path().apply { moveTo(offsetX, offsetY) }
         val duration = Random.nextLong(65L, 115L)
         val gesture = GestureDescription.Builder()
@@ -58,16 +59,22 @@ class AutoClickAccessibilityService : AccessibilityService() {
         }
     }
 
-    suspend fun performSwipeUp(screenWidth: Int, screenHeight: Int): Boolean {
-        val cx = screenWidth * 0.5f
-        val startY = screenHeight * 0.72f
-        val endY = screenHeight * 0.30f
+    suspend fun performSwipeUp(
+        screenWidth: Int,
+        screenHeight: Int,
+        startRatio: Float = 0.72f,
+        endRatio: Float = 0.30f,
+        durationMs: Long = 420L
+    ): Boolean {
+        val cx = screenWidth * 0.45f
+        val startY = screenHeight * startRatio
+        val endY = screenHeight * endRatio
         val path = Path().apply {
             moveTo(cx, startY)
-            lineTo(cx + Random.nextInt(-15, 16), endY)
+            lineTo(cx + Random.nextInt(-12, 13), endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 380L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
 
         return suspendCancellableCoroutine { cont ->
@@ -86,18 +93,26 @@ class AutoClickAccessibilityService : AccessibilityService() {
     suspend fun fillTextFields(
         answers: List<String>,
         fallbackPoints: List<PointF>
+    ): Int = fillTextFieldsInRange(answers, fallbackPoints, 0f, Float.MAX_VALUE)
+
+    suspend fun fillTextFieldsInRange(
+        answers: List<String>,
+        fallbackPoints: List<PointF>,
+        minY: Float,
+        maxY: Float
     ): Int {
         if (answers.isEmpty()) return 0
         val root = rootInActiveWindow ?: return 0
-        val editableNodes = mutableListOf<AccessibilityNodeInfo>()
-        collectEditableNodes(root, editableNodes)
+        val editableNodes = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        collectEditableNodesInRange(root, minY, maxY, editableNodes)
+        editableNodes.sortBy { it.second }
 
         var filledCount = 0
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
         for (index in answers.indices) {
             val text = answers[index]
-            val targetNode = editableNodes.getOrNull(index)
+            val targetNode = editableNodes.getOrNull(index)?.first
 
             if (targetNode != null) {
                 targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
@@ -136,9 +151,11 @@ class AutoClickAccessibilityService : AccessibilityService() {
         return filledCount
     }
 
-    private fun collectEditableNodes(
+    private fun collectEditableNodesInRange(
         node: AccessibilityNodeInfo?,
-        out: MutableList<AccessibilityNodeInfo>
+        minY: Float,
+        maxY: Float,
+        out: MutableList<Pair<AccessibilityNodeInfo, Int>>
     ) {
         if (node == null) return
         val className = node.className?.toString().orEmpty()
@@ -147,10 +164,15 @@ class AutoClickAccessibilityService : AccessibilityService() {
             (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
 
         if (isEditable && node.isVisibleToUser) {
-            out.add(node)
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val cy = rect.centerY().toFloat()
+            if (cy in minY..maxY) {
+                out.add(node to rect.centerY())
+            }
         }
         for (i in 0 until node.childCount) {
-            collectEditableNodes(node.getChild(i), out)
+            collectEditableNodesInRange(node.getChild(i), minY, maxY, out)
         }
     }
 }

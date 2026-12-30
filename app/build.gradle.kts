@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.autoquiz"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     buildTypes {
@@ -49,6 +49,7 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
 
     // ML Kit offline Chinese OCR with bounding boxes
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
