@@ -194,7 +194,7 @@ class FloatingControlService : Service() {
 
         val container = FrameLayout(this)
 
-        // ========== 1. 展开态：毛玻璃深色卡片 ==========
+        // ========== 1. 展开态：深色毛玻璃卡片 ==========
         val expanded = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(12))
@@ -246,14 +246,14 @@ class FloatingControlService : Service() {
             text = "就绪 · 选「单步」或「滚屏」开始"
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 11.5f
-            maxLines = 2
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), dp(7), dp(10), dp(7))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1AFFFFFF"))
                 cornerRadius = dpf(10f)
             }
-            layoutParams = LinearLayout.LayoutParams(dp(236), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(244), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
                 bottomMargin = dp(10)
             }
@@ -262,7 +262,7 @@ class FloatingControlService : Service() {
 
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(dp(236), LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(dp(244), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val stepBtn = createPillButton("单步答题", "#2563EB", marginEndDp = 6) {
@@ -294,7 +294,7 @@ class FloatingControlService : Service() {
                 setColor(Color.parseColor("#334155"))
                 cornerRadius = dpf(10f)
             }
-            layoutParams = LinearLayout.LayoutParams(dp(236), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(244), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             }
             visibility = View.GONE
@@ -465,6 +465,21 @@ class FloatingControlService : Service() {
         }
     }
 
+    private fun isBlockAnsweredOnScreen(
+        acc: AutoClickAccessibilityService,
+        block: QuestionBlock
+    ): Boolean {
+        if (block.isVisuallyAnswered) return true
+        val isTextType = block.detectedTypeHint == "填空题" || block.detectedTypeHint == "简答题"
+        if (isTextType && acc.hasFilledTextInRange(block.topY - 40f, block.bottomY + 260f)) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 单步答题：只解答当前屏幕内完整且未做过的题目，不自动滚屏或翻页
+     */
     private fun runSingleStep() {
         runJob?.cancel()
         runJob = serviceScope.launch {
@@ -491,18 +506,40 @@ class FloatingControlService : Service() {
 
             try {
                 val parsed = withContext(Dispatchers.Default) { ocrParser.parse(bitmap) }
-                val multiComplete = parsed.blocks.filter { it.isLikelyComplete }
+                val completeBlocks = parsed.blocks.filter { it.isLikelyComplete }
 
-                if (parsed.blocks.size > 1 && multiComplete.isNotEmpty()) {
-                    val modeTag = if (config.enableVision) "识图" else "文本"
-                    updateStatus("单步识别 ${multiComplete.size} 题，请求 ${config.modelId} ($modeTag)...")
-                    val answers = llmClient.solveBatch(config, multiComplete, if (config.enableVision) bitmap else null)
-                    val summary = applyBatchAnswers(acc, multiComplete, answers)
-                    setIndicatorColor("#10B981")
-                    updateStatus("单步完成 · $summary")
+                if (parsed.blocks.size > 1 && completeBlocks.isNotEmpty()) {
+                    val skipped = mutableListOf<String>()
+                    val targets = mutableListOf<QuestionBlock>()
+                    for (b in completeBlocks) {
+                        if (config.skipAnswered && isBlockAnsweredOnScreen(acc, b)) {
+                            skipped.add(b.questionNumber?.let { "${it}题" } ?: b.id)
+                        } else {
+                            targets.add(b)
+                        }
+                    }
+
+                    if (targets.isEmpty()) {
+                        setIndicatorColor("#10B981")
+                        updateStatus("本屏 ${skipped.joinToString(",")} 均已做过，已自动跳过")
+                    } else {
+                        val modeTag = if (config.enableVision) "识图" else "文本"
+                        updateStatus("单步请求 ${targets.size} 题 ($modeTag)...")
+                        val answers = llmClient.solveBatch(config, targets, if (config.enableVision) bitmap else null)
+                        val summary = applyBatchAnswers(acc, targets, answers)
+                        val skipHint = if (skipped.isNotEmpty()) " | 跳过已做:${skipped.joinToString(",")}" else ""
+                        setIndicatorColor("#10B981")
+                        updateStatus("单步完成 · $summary$skipHint")
+                    }
                 } else {
-                    executeSingleQuestionOnBitmap(acc, config, bitmap, parsed, autoNext = false)
-                    setIndicatorColor("#10B981")
+                    val firstBlock = parsed.blocks.firstOrNull()
+                    if (config.skipAnswered && firstBlock != null && isBlockAnsweredOnScreen(acc, firstBlock)) {
+                        setIndicatorColor("#10B981")
+                        updateStatus("检测到本题已作答，已自动跳过")
+                    } else {
+                        executeSingleQuestionOnBitmap(acc, config, bitmap, parsed, autoNext = false)
+                        setIndicatorColor("#10B981")
+                    }
                 }
             } catch (e: Exception) {
                 setIndicatorColor("#EF4444")
@@ -513,6 +550,11 @@ class FloatingControlService : Service() {
         }
     }
 
+    /**
+     * 智能滚屏连答 v1.3：
+     * - 阶段一（向下作答）：无惯性精准拖动 + 基于题块位置动态计算滚动距离（绝不翻过头）+ 视觉/输入检测自动跳过已做题；
+     * - 阶段二（回扫查漏）：到达底部后自动温和向上回扫全卷，复检每一道题的真实作答状态，发现漏题或未点中立即补答。
+     */
     private fun startScrollLoop() {
         stopLoop()
         activeLoopMode = LoopMode.SCROLL_DOWN
@@ -535,22 +577,28 @@ class FloatingControlService : Service() {
                 return@launch
             }
 
-            val solvedBlocks = mutableListOf<QuestionBlock>()
+            val handledBlocks = mutableListOf<QuestionBlock>()
+            var answeredCount = 0
+            var skippedCount = 0
+            var repairedCount = 0
+            var visualDetectorConfirmed = false
+
             var lastFullText = ""
             var staleScrollCount = 0
+            var phase1Failed = false
 
+            // ==================== 阶段一：向下自适应滚屏作答 ====================
             while (isActive && activeLoopMode == LoopMode.SCROLL_DOWN) {
-                updateStatus("滚屏扫描当前题目...")
+                updateStatus("扫描中 · 已答 $answeredCount / 跳过已做 $skippedCount ...")
                 val bitmap = captureWithoutOverlay()
                 if (bitmap == null) {
                     updateStatus("截屏失败，已暂停滚屏")
                     setIndicatorColor("#EF4444")
-                    stopLoop(resetIndicator = false)
+                    phase1Failed = true
                     break
                 }
 
-                var shouldStop = false
-                var hasError = false
+                var phase1Done = false
                 try {
                     val parsed = withContext(Dispatchers.Default) { ocrParser.parse(bitmap) }
 
@@ -561,28 +609,37 @@ class FloatingControlService : Service() {
                     }
 
                     val atBottom = parsed.hasBottomAnchor || staleScrollCount >= 1
+                    val targets = mutableListOf<QuestionBlock>()
+                    val pendingIncomplete = mutableListOf<QuestionBlock>()
+                    val justSkippedLabels = mutableListOf<String>()
 
-                    var targets = parsed.blocks.filter { block ->
-                        block.isLikelyComplete && !isBlockAlreadySolved(block, solvedBlocks)
-                    }
-
-                    if (targets.isEmpty() && atBottom) {
-                        targets = parsed.blocks.filter { block ->
-                            !isBlockAlreadySolved(block, solvedBlocks) &&
-                                (block.optionPoints.size >= 2 ||
-                                    block.detectedTypeHint == "填空题" ||
-                                    block.detectedTypeHint == "简答题")
+                    for (block in parsed.blocks) {
+                        if (block.isVisuallyAnswered) {
+                            visualDetectorConfirmed = true
                         }
-                    }
+                        val alreadyInSession = isBlockAlreadySolved(block, handledBlocks)
+                        val answeredOnScreen = config.skipAnswered && isBlockAnsweredOnScreen(acc, block)
 
-                    if (targets.isEmpty() && parsed.blocks.size == 1) {
-                        val only = parsed.blocks.first()
-                        if (!isBlockAlreadySolved(only, solvedBlocks) &&
-                            (only.optionPoints.size >= 2 ||
-                                only.detectedTypeHint == "填空题" ||
-                                only.detectedTypeHint == "简答题")
-                        ) {
-                            targets = listOf(only)
+                        if (answeredOnScreen) {
+                            if (!alreadyInSession) {
+                                handledBlocks.add(block)
+                                skippedCount++
+                                justSkippedLabels.add(block.questionNumber?.let { "${it}题" } ?: block.id)
+                            }
+                            continue
+                        }
+
+                        if (alreadyInSession) continue
+
+                        val canAnswerAtEdge = (atBottom || parsed.blocks.size == 1) &&
+                            (block.optionPoints.size >= 2 ||
+                                block.detectedTypeHint == "填空题" ||
+                                block.detectedTypeHint == "简答题")
+
+                        if (block.isLikelyComplete || canAnswerAtEdge) {
+                            targets.add(block)
+                        } else {
+                            pendingIncomplete.add(block)
                         }
                     }
 
@@ -597,47 +654,225 @@ class FloatingControlService : Service() {
                             if (config.enableVision) bitmap else null
                         )
                         val summary = applyBatchAnswers(acc, targets, answers)
-                        solvedBlocks.addAll(targets)
-                        updateStatus("累计 ${solvedBlocks.size} 题 · $summary")
-                        delay(450)
-                    } else if (staleScrollCount >= 2) {
-                        updateStatus("已滑到底部（共答 ${solvedBlocks.size} 题），请人工核对提交")
-                        shouldStop = true
-                    } else {
-                        updateStatus("本屏已答或未完整露出，继续下滑...")
+                        handledBlocks.addAll(targets)
+                        answeredCount += targets.size
+                        val skipNote = if (justSkippedLabels.isNotEmpty()) " 跳过:${justSkippedLabels.joinToString(",")}" else ""
+                        updateStatus("已答 $answeredCount / 跳 $skippedCount · $summary$skipNote")
+                        delay(420)
+                    } else if (justSkippedLabels.isNotEmpty()) {
+                        updateStatus("跳过已做：${justSkippedLabels.joinToString(",")} · 累计跳过 $skippedCount")
+                        delay(260)
                     }
 
-                    if (!shouldStop) {
-                        if (parsed.hasBottomAnchor && staleScrollCount >= 1 && targets.isEmpty()) {
-                            updateStatus("已达测验底部（共答 ${solvedBlocks.size} 题），已暂停")
-                            shouldStop = true
-                        } else {
-                            lastFullText = parsed.fullText
-                            acc.performSwipeUp(
-                                realScreenWidth,
-                                realScreenHeight,
-                                startRatio = 0.74f,
-                                endRatio = 0.28f,
-                                durationMs = 460L
-                            )
-                            delay(900)
-                        }
+                    // 判断是否到达底部结束阶段一
+                    val reachedEnd = staleScrollCount >= 2 ||
+                        (parsed.hasBottomAnchor && pendingIncomplete.isEmpty() && targets.isEmpty() && staleScrollCount >= 1)
+
+                    if (reachedEnd) {
+                        phase1Done = true
+                    } else {
+                        lastFullText = parsed.fullText
+                        // 动态计算下一段无惯性滚动像素距离，彻底避免长短题混排时翻过头
+                        val dyPx = computeAdaptiveDownScrollPx(
+                            parsed = parsed,
+                            pendingIncomplete = pendingIncomplete
+                        )
+                        acc.performPrecisionScroll(
+                            screenWidth = realScreenWidth,
+                            screenHeight = realScreenHeight,
+                            dyPx = dyPx,
+                            scrollDownContent = true,
+                            dragDurationMs = 560L,
+                            holdMs = 160L
+                        )
+                        delay(780)
                     }
                 } catch (e: Exception) {
                     updateStatus("滚屏异常：${e.message?.take(60)}")
                     setIndicatorColor("#EF4444")
-                    hasError = true
-                    shouldStop = true
+                    phase1Failed = true
+                    break
                 } finally {
                     bitmap.recycle()
                 }
 
-                if (shouldStop) {
-                    stopLoop(resetIndicator = !hasError)
-                    break
+                if (phase1Done) break
+            }
+
+            if (phase1Failed || !isActive || activeLoopMode != LoopMode.SCROLL_DOWN) {
+                stopLoop(resetIndicator = !phase1Failed)
+                return@launch
+            }
+
+            // ==================== 阶段二：全卷向上回扫查漏补缺 ====================
+            if (config.auditAfterFinish) {
+                setIndicatorColor("#8B5CF6")
+                updateStatus("初轮完毕(答 $answeredCount / 跳 $skippedCount)，开始向上回扫查漏...")
+                delay(550)
+
+                val auditedRetryBlocks = mutableListOf<QuestionBlock>()
+                var lastAuditText = ""
+                var staleTopCount = 0
+                var auditFailed = false
+
+                while (isActive && activeLoopMode == LoopMode.SCROLL_DOWN) {
+                    // 每次向上回滚约 42% 屏高（无惯性），确保每一题在视口内完整露出
+                    acc.performPrecisionScroll(
+                        screenWidth = realScreenWidth,
+                        screenHeight = realScreenHeight,
+                        dyPx = realScreenHeight * 0.42f,
+                        scrollDownContent = false,
+                        dragDurationMs = 540L,
+                        holdMs = 160L
+                    )
+                    delay(760)
+
+                    val bitmap = captureWithoutOverlay()
+                    if (bitmap == null) {
+                        updateStatus("回扫截屏失败，已暂停")
+                        setIndicatorColor("#EF4444")
+                        auditFailed = true
+                        break
+                    }
+
+                    var reachedTop = false
+                    try {
+                        val parsed = withContext(Dispatchers.Default) { ocrParser.parse(bitmap) }
+
+                        if (isHighlySimilar(lastAuditText, parsed.fullText)) {
+                            staleTopCount++
+                        } else {
+                            staleTopCount = 0
+                        }
+                        lastAuditText = parsed.fullText
+
+                        val missedTargets = mutableListOf<QuestionBlock>()
+                        for (block in parsed.blocks) {
+                            if (block.isVisuallyAnswered) {
+                                visualDetectorConfirmed = true
+                            }
+                            if (isBlockAnsweredOnScreen(acc, block)) {
+                                if (!isBlockAlreadySolved(block, handledBlocks)) {
+                                    handledBlocks.add(block)
+                                    skippedCount++
+                                }
+                                continue
+                            }
+
+                            // 已在回扫中补答过一次的题不再重复
+                            if (isBlockAlreadySolved(block, auditedRetryBlocks)) continue
+
+                            val readyInAudit = block.isLikelyComplete ||
+                                (staleTopCount >= 1 && (block.optionPoints.size >= 2 ||
+                                    block.detectedTypeHint == "填空题" ||
+                                    block.detectedTypeHint == "简答题"))
+                            if (!readyInAudit) continue
+
+                            val handledInPhase1 = isBlockAlreadySolved(block, handledBlocks)
+                            val isTextType = block.detectedTypeHint == "填空题" || block.detectedTypeHint == "简答题"
+
+                            // 1) 阶段一完全没遇到过的题 -> 必补答；
+                            // 2) 阶段一点过但视觉检测已确认生效且屏幕上 0 选项高亮（说明上次漏点）-> 补点一次；
+                            // 3) 填空/简答输入框依然为空 -> 补填一次。
+                            val shouldRepair = !handledInPhase1 ||
+                                (visualDetectorConfirmed && !block.isVisuallyAnswered && !isTextType) ||
+                                isTextType
+
+                            if (shouldRepair) {
+                                missedTargets.add(block)
+                            }
+                        }
+
+                        if (missedTargets.isNotEmpty()) {
+                            val modeTag = if (config.enableVision) "识图" else "文本"
+                            val labels = missedTargets.joinToString(",") { it.questionNumber?.let { n -> "第${n}题" } ?: it.id }
+                            updateStatus("回扫发现漏题($labels)，正在补答($modeTag)...")
+
+                            val answers = llmClient.solveBatch(
+                                config,
+                                missedTargets,
+                                if (config.enableVision) bitmap else null
+                            )
+                            val summary = applyBatchAnswers(acc, missedTargets, answers)
+                            auditedRetryBlocks.addAll(missedTargets)
+                            for (b in missedTargets) {
+                                if (!isBlockAlreadySolved(b, handledBlocks)) {
+                                    handledBlocks.add(b)
+                                }
+                            }
+                            repairedCount += missedTargets.size
+                            updateStatus("已补漏 $repairedCount 题 · $summary")
+                            delay(420)
+                        } else {
+                            updateStatus("回扫复查中 · 初答 $answeredCount / 跳 $skippedCount / 补漏 $repairedCount")
+                        }
+
+                        if (staleTopCount >= 2) {
+                            reachedTop = true
+                        }
+                    } catch (e: Exception) {
+                        updateStatus("回扫异常：${e.message?.take(60)}")
+                        setIndicatorColor("#EF4444")
+                        auditFailed = true
+                        break
+                    } finally {
+                        bitmap.recycle()
+                    }
+
+                    if (reachedTop) break
                 }
+
+                if (auditFailed) {
+                    stopLoop(resetIndicator = false)
+                    return@launch
+                }
+
+                val finalMsg = if (repairedCount > 0) {
+                    "全部完成并复查完毕 · 初答 $answeredCount · 跳已做 $skippedCount · 补漏 $repairedCount 题"
+                } else {
+                    "全部完成并复查无漏题 · 作答 $answeredCount · 跳过已做 $skippedCount 题"
+                }
+                updateStatus(finalMsg)
+                Toast.makeText(this@FloatingControlService, finalMsg, Toast.LENGTH_LONG).show()
+            } else {
+                val msg = "已滑到底部 · 作答 $answeredCount · 跳过已做 $skippedCount 题，请人工核对提交"
+                updateStatus(msg)
+                Toast.makeText(this@FloatingControlService, msg, Toast.LENGTH_LONG).show()
+            }
+
+            stopLoop(resetIndicator = true)
+        }
+    }
+
+    /**
+     * 基于当前屏幕题块坐标，动态计算向下滚动的精确像素距离：
+     * - 若底部存在截断/未答完的题块，将其顶部对齐至屏幕上方安全区（0.15H），单步上限 0.46H；
+     * - 若当前屏所有题块均已处理，将最后一个题块底部推至 0.16H（保留安全重叠区），单步上限 0.44H；
+     * 配合无惯性拖动手势，无论短题还是长题都不会跳过任何题目。
+     */
+    private fun computeAdaptiveDownScrollPx(
+        parsed: ParsedScreen,
+        pendingIncomplete: List<QuestionBlock>
+    ): Float {
+        val h = realScreenHeight.toFloat()
+        val safeTopAnchor = h * 0.15f
+
+        val firstPending = pendingIncomplete.firstOrNull()
+        if (firstPending != null) {
+            return if (firstPending.topY <= h * 0.25f) {
+                // 超长题顶部已在屏幕上方，温和滚动 28% 屏高露出下方选项
+                h * 0.28f
+            } else {
+                (firstPending.topY - safeTopAnchor).coerceIn(h * 0.18f, h * 0.46f)
             }
         }
+
+        val lastBlock = parsed.blocks.lastOrNull()
+        if (lastBlock != null) {
+            return (lastBlock.bottomY - h * 0.16f).coerceIn(h * 0.20f, h * 0.44f)
+        }
+
+        return h * 0.34f
     }
 
     private fun startPageLoop() {
@@ -675,7 +910,13 @@ class FloatingControlService : Service() {
                 var hasError = false
                 val screenText = try {
                     val parsed = withContext(Dispatchers.Default) { ocrParser.parse(bitmap) }
-                    executeSingleQuestionOnBitmap(acc, config, bitmap, parsed, autoNext = true)
+                    val firstBlock = parsed.blocks.firstOrNull()
+                    if (config.skipAnswered && firstBlock != null && isBlockAnsweredOnScreen(acc, firstBlock)) {
+                        updateStatus("本题已作答，自动跳过并翻页...")
+                        advanceToNextPage(acc, parsed)
+                    } else {
+                        executeSingleQuestionOnBitmap(acc, config, bitmap, parsed, autoNext = true)
+                    }
                 } catch (e: Exception) {
                     updateStatus("异常：${e.message?.take(60)}")
                     setIndicatorColor("#EF4444")
@@ -700,9 +941,66 @@ class FloatingControlService : Service() {
                     sameCount = 0
                 }
                 lastText = screenText
-                delay(1200)
+                delay(1100)
             }
         }
+    }
+
+    private suspend fun advanceToNextPage(
+        acc: AutoClickAccessibilityService,
+        parsed: ParsedScreen
+    ): String? {
+        if (parsed.hasSubmitOnly) {
+            val prog = if (parsed.progressCurrent != null && parsed.progressTotal != null) {
+                "(${parsed.progressCurrent}/${parsed.progressTotal})"
+            } else {
+                ""
+            }
+            updateStatus("已到达最后一题$prog，自动暂停请人工核对提交！")
+            return null
+        }
+
+        // 优先使用精准 OCR 定位的“下一题”坐标，其次使用无障碍节点树直接定位
+        var nextPt = parsed.nextButtonPoint ?: acc.findNextButtonPoint(realScreenWidth, realScreenHeight)
+
+        // 若未找到且当前屏幕上尚未出现导航栏（说明是一道超长题，按钮还在屏幕下方），下滑后再找一次
+        if (nextPt == null && !parsed.navBarVisible) {
+            acc.performPrecisionScroll(
+                screenWidth = realScreenWidth,
+                screenHeight = realScreenHeight,
+                dyPx = realScreenHeight * 0.42f,
+                scrollDownContent = true,
+                dragDurationMs = 520L,
+                holdMs = 150L
+            )
+            delay(700)
+            nextPt = acc.findNextButtonPoint(realScreenWidth, realScreenHeight)
+            if (nextPt == null) {
+                val retryBmp = captureWithoutOverlay()
+                if (retryBmp != null) {
+                    val retryParsed = withContext(Dispatchers.Default) { ocrParser.parse(retryBmp) }
+                    retryBmp.recycle()
+                    if (retryParsed.hasSubmitOnly) {
+                        updateStatus("已到达最后一题，自动暂停请人工核对提交！")
+                        return null
+                    }
+                    nextPt = retryParsed.nextButtonPoint
+                }
+            }
+        }
+
+        if (nextPt != null) {
+            delay(350)
+            acc.performTap(nextPt.x, nextPt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
+            return parsed.fullText
+        }
+
+        if (parsed.navBarVisible) {
+            updateStatus("导航栏已无「下一题」（可能已到末题），已自动暂停")
+        } else {
+            updateStatus("未找到「下一题」，已自动暂停")
+        }
+        return null
     }
 
     private suspend fun executeSingleQuestionOnBitmap(
@@ -744,27 +1042,7 @@ class FloatingControlService : Service() {
         }
 
         if (autoNext) {
-            if (parsed.hasSubmitOnly) {
-                updateStatus("已到达交卷页，自动暂停请人工核对！")
-                return null
-            }
-            var nextPt = parsed.nextButtonPoint
-            if (nextPt == null) {
-                acc.performSwipeUp(realScreenWidth, realScreenHeight)
-                delay(600)
-                val retryBmp = captureWithoutOverlay()
-                if (retryBmp != null) {
-                    nextPt = withContext(Dispatchers.Default) { ocrParser.parse(retryBmp) }.nextButtonPoint
-                    retryBmp.recycle()
-                }
-            }
-            if (nextPt != null) {
-                delay(400)
-                acc.performTap(nextPt.x, nextPt.y, realScreenWidth.toFloat(), realScreenHeight.toFloat())
-            } else {
-                updateStatus("未找到「下一题」，已自动暂停")
-                return null
-            }
+            return advanceToNextPage(acc, parsed)
         }
         return parsed.fullText
     }

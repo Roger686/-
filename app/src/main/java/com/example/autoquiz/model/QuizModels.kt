@@ -7,12 +7,21 @@ data class ModelConfig(
     val baseUrl: String = "https://api.deepseek.com/v1",
     val apiKey: String = "",
     val modelId: String = "deepseek-chat",
-    val enableVision: Boolean = false
+    val enableVision: Boolean = false,
+    val skipAnswered: Boolean = true,
+    val auditAfterFinish: Boolean = true
+)
+
+data class OcrElement(
+    val text: String,
+    val rect: Rect
 )
 
 data class OcrLine(
     val text: String,
-    val rect: Rect
+    val rect: Rect,
+    val firstElementRect: Rect = rect,
+    val elements: List<OcrElement> = emptyList()
 ) {
     val center: PointF get() = PointF(rect.exactCenterX(), rect.exactCenterY())
 }
@@ -24,20 +33,27 @@ data class QuestionBlock(
     val detectedTypeHint: String,
     val text: String,
     val optionPoints: Map<String, PointF>,
+    val selectedOptions: Set<String> = emptySet(),
     val inputFallbackPoints: List<PointF>,
     val topY: Float,
     val bottomY: Float,
     val isLikelyComplete: Boolean
-)
+) {
+    val isVisuallyAnswered: Boolean get() = selectedOptions.isNotEmpty()
+}
 
 data class ParsedScreen(
     val fullText: String,
     val detectedTypeHint: String,
     val optionPoints: Map<String, PointF>,
+    val selectedOptions: Set<String> = emptySet(),
     val inputFallbackPoints: List<PointF>,
     val nextButtonPoint: PointF?,
     val hasSubmitOnly: Boolean,
     val hasBottomAnchor: Boolean,
+    val navBarVisible: Boolean = false,
+    val progressCurrent: Int? = null,
+    val progressTotal: Int? = null,
     val blocks: List<QuestionBlock> = emptyList()
 )
 

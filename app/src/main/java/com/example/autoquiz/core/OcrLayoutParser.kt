@@ -1,7 +1,10 @@
 package com.example.autoquiz.core
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PointF
+import android.graphics.Rect
+import com.example.autoquiz.model.OcrElement
 import com.example.autoquiz.model.OcrLine
 import com.example.autoquiz.model.ParsedScreen
 import com.example.autoquiz.model.QuestionBlock
@@ -13,6 +16,10 @@ import kotlin.math.abs
 
 class OcrLayoutParser {
     private val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+
+    private val nextBtnRegex = Regex("下\\s*[一1lI|—\\-]?\\s*[题題]")
+    private val prevBtnRegex = Regex("上\\s*[一1lI|—\\-]?\\s*[题題]")
+    private val progressRegex = Regex("^(\\d{1,3})\\s*/\\s*(\\d{1,3})$")
 
     private data class VisualRow(
         val lines: List<OcrLine>
@@ -45,52 +52,194 @@ class OcrLayoutParser {
                 if (box.centerY() !in topCutoff..bottomCutoff || t.isBlank()) continue
                 if (t == "写笔记") continue
                 if (box.centerY() < height * 0.11f && (t == "章节" || t == "讨论" || t == "返回")) continue
-                rawLines.add(OcrLine(t, box))
+
+                val elems = line.elements.mapNotNull { el ->
+                    val eb = el.boundingBox ?: return@mapNotNull null
+                    val et = normalizeCircledLetters(el.text.trim())
+                    if (et.isBlank()) null else OcrElement(et, eb)
+                }
+                val firstElemBox = elems.firstOrNull()?.rect ?: box
+                rawLines.add(OcrLine(t, box, firstElemBox, elems))
             }
         }
 
         val rows = groupIntoVisualRows(rawLines, height)
         val contentRows = mutableListOf<VisualRow>()
+
         var nextBtn: PointF? = null
         var hasSubmitBtn = false
         var hasBottomAnchor = false
+        var navBarVisible = false
+        var prevBtnRect: Rect? = null
+        var cardBtnRect: Rect? = null
+        var progressCurrent: Int? = null
+        var progressTotal: Int? = null
 
         for (row in rows) {
-            val t = row.text.trim()
-            if (row.centerY > height * 0.65f) {
-                if (t.contains("下一题")) {
-                    nextBtn = row.firstLine.center
-                    continue
+            val rowText = row.text.trim()
+
+            // 放宽垂直范围至 0.25H 以上（短题目的导航栏会紧跟选项 D 出现在 0.50H~0.60H 附近，不能用 0.65H 截断）
+            if (row.centerY > height * 0.25f) {
+                // 逐个 OCR 文本行精细扫描，绝不拿整行首元素（<上一题 / 答题卡）当“下一题”坐标
+                val matchedNext = findNextButtonPointInRow(row, width)
+                if (matchedNext != null) {
+                    nextBtn = matchedNext
+                    navBarVisible = true
                 }
-                if (t == "提交" || t == "交卷" || t.contains("提交试卷") ||
-                    t.contains("整卷预览") || t.contains("暂时保存") || t.contains("提交作业")
-                ) {
-                    hasSubmitBtn = true
-                    hasBottomAnchor = true
+
+                var isNavRow = matchedNext != null
+                for (line in row.lines) {
+                    val lt = line.text.trim()
+                    if (prevBtnRegex.containsMatchIn(lt)) {
+                        prevBtnRect = line.rect
+                        navBarVisible = true
+                        isNavRow = true
+                    }
+                    if (lt.contains("答题卡")) {
+                        cardBtnRect = line.rect
+                        navBarVisible = true
+                        isNavRow = true
+                    }
+                    val pm = progressRegex.find(lt)
+                    if (pm != null && line.rect.centerX() in (width * 0.25f).toInt()..(width * 0.75f).toInt()) {
+                        progressCurrent = pm.groupValues[1].toIntOrNull()
+                        progressTotal = pm.groupValues[2].toIntOrNull()
+                        isNavRow = true
+                    }
+                    if (isSubmitText(lt) && row.centerY > height * 0.35f) {
+                        hasSubmitBtn = true
+                        hasBottomAnchor = true
+                        navBarVisible = true
+                        isNavRow = true
+                    }
+                }
+
+                // 如果整行都是导航栏（<上一题 / 3/9 / 答题卡 / 下一题> / 提交），剔除出题干内容
+                if (isNavRow && isPureNavRow(rowText, row.lines)) {
                     continue
                 }
             }
+
             contentRows.add(row)
         }
 
+        // 若 OCR 漏识了右侧“下一题 >”，但已清晰识别出同一导航栏的“<上一题”和“答题卡”，
+        // 且进度表明未到最后一题（如 3/9）且无提交按钮，则按学习通对称布局推算右侧“下一题”安全点击点
+        if (nextBtn == null && !hasSubmitBtn && cardBtnRect != null && prevBtnRect != null) {
+            val notLast = (progressCurrent == null || progressTotal == null || progressCurrent < progressTotal)
+            if (notLast && abs(cardBtnRect.centerY() - prevBtnRect.centerY()) < height * 0.08f) {
+                val navY = prevBtnRect.exactCenterY()
+                val symX = (width - prevBtnRect.exactCenterX()).coerceIn(width * 0.74f, width * 0.88f)
+                nextBtn = PointF(symX, navY)
+            }
+        }
+
+        // 二次安全校验：绝不允许 nextBtn 落到“答题卡”或“上一题”区域内
+        if (nextBtn != null) {
+            val inCard = cardBtnRect != null &&
+                nextBtn.x in (cardBtnRect.left - width * 0.06f)..(cardBtnRect.right + width * 0.06f) &&
+                abs(nextBtn.y - cardBtnRect.exactCenterY()) < height * 0.05f
+            val inPrev = prevBtnRect != null &&
+                nextBtn.x <= prevBtnRect.right + width * 0.04f &&
+                abs(nextBtn.y - prevBtnRect.exactCenterY()) < height * 0.05f
+            if (inCard || inPrev) {
+                // 若异常落在左/中区域，但导航栏确实存在且未到尾题，修正到右侧区域，否则置空避免误点
+                val notLast = (progressCurrent == null || progressTotal == null || progressCurrent < progressTotal)
+                nextBtn = if (!hasSubmitBtn && notLast && prevBtnRect != null) {
+                    PointF((width * 0.83f), prevBtnRect.exactCenterY())
+                } else {
+                    null
+                }
+            }
+        }
+
+        val isAtFinalProgress = progressCurrent != null && progressTotal != null && progressCurrent >= progressTotal
         val fullText = contentRows.joinToString("\n") { it.text }
         val flatOptions = linkedMapOf<String, PointF>()
+        val flatSelected = linkedSetOf<String>()
         val flatInputs = mutableListOf<PointF>()
-        extractOptionsAndInputs(contentRows, width, flatOptions, flatInputs)
+        extractOptionsAndInputs(bitmap, contentRows, width, flatOptions, flatSelected, flatInputs)
 
-        val blocks = buildQuestionBlocks(contentRows, width, height, hasBottomAnchor)
+        val blocks = buildQuestionBlocks(bitmap, contentRows, width, height, hasBottomAnchor)
         val overallTypeHint = detectTypeHint(fullText)
 
         return ParsedScreen(
             fullText = fullText,
             detectedTypeHint = overallTypeHint,
             optionPoints = flatOptions,
+            selectedOptions = flatSelected,
             inputFallbackPoints = flatInputs,
             nextButtonPoint = nextBtn,
-            hasSubmitOnly = hasSubmitBtn && nextBtn == null,
+            hasSubmitOnly = (hasSubmitBtn || isAtFinalProgress) && nextBtn == null,
             hasBottomAnchor = hasBottomAnchor,
+            navBarVisible = navBarVisible,
+            progressCurrent = progressCurrent,
+            progressTotal = progressTotal,
             blocks = blocks
         )
+    }
+
+    /**
+     * 在导航行内精准定位“下一题”的坐标：
+     * 1) 优先找独立的只包含“下一题”的 OcrLine，取其中心点；
+     * 2) 若 ML Kit 把“答题卡 下一题>”合并成了同一 OcrLine，则从 line.elements 中精准提取“下一题”子框；
+     * 3) 若元素也被粘连，则取该合并框的最右侧区域（避开左侧的“上一题”和中间的“答题卡”）。
+     */
+    private fun findNextButtonPointInRow(row: VisualRow, screenWidth: Int): PointF? {
+        for (line in row.lines.asReversed()) {
+            val lt = line.text.trim()
+            if (!nextBtnRegex.containsMatchIn(lt)) continue
+
+            val hasOtherNavText = prevBtnRegex.containsMatchIn(lt) || lt.contains("答题卡")
+            if (!hasOtherNavText) {
+                return line.center
+            }
+
+            // 合并行：在 elements 中找精准的“下一题”元素子框
+            val matchedElemRects = mutableListOf<Rect>()
+            for (el in line.elements) {
+                if (nextBtnRegex.containsMatchIn(el.text) ||
+                    el.text == "下" || el.text == "一" || el.text == "题" || el.text == "題" || el.text == ">"
+                ) {
+                    // 只取靠右的字符，排除“上一题”里的“一”“题”
+                    if (el.rect.centerX() > screenWidth * 0.55f) {
+                        matchedElemRects.add(el.rect)
+                    }
+                }
+            }
+            if (matchedElemRects.isNotEmpty()) {
+                val minL = matchedElemRects.minOf { it.left }
+                val minT = matchedElemRects.minOf { it.top }
+                val maxR = matchedElemRects.maxOf { it.right }
+                val maxB = matchedElemRects.maxOf { it.bottom }
+                return PointF((minL + maxR) / 2f, (minT + maxB) / 2f)
+            }
+
+            // 兜底：取合并框最右侧 15% 处，远离中间的答题卡
+            val safeX = (line.rect.right - screenWidth * 0.08f)
+                .coerceIn(screenWidth * 0.72f, screenWidth * 0.90f)
+            return PointF(safeX, line.rect.exactCenterY())
+        }
+        return null
+    }
+
+    private fun isSubmitText(t: String): Boolean {
+        return t == "提交" || t == "交卷" || t.contains("提交试卷") ||
+            t.contains("整卷预览") || t.contains("暂时保存") || t.contains("提交作业") || t == "交卷并查看结果"
+    }
+
+    private fun isPureNavRow(rowText: String, lines: List<OcrLine>): Boolean {
+        // 避免误删题干里恰好提到“下一题”的长句
+        if (rowText.length > 26) return false
+        return lines.all { line ->
+            val lt = line.text.trim()
+            nextBtnRegex.containsMatchIn(lt) ||
+                prevBtnRegex.containsMatchIn(lt) ||
+                lt.contains("答题卡") ||
+                progressRegex.matches(lt) ||
+                isSubmitText(lt) ||
+                lt == "<" || lt == ">" || lt == "＜" || lt == "＞"
+        }
     }
 
     private fun normalizeCircledLetters(input: String): String {
@@ -128,6 +277,7 @@ class OcrLayoutParser {
     }
 
     private fun buildQuestionBlocks(
+        bitmap: Bitmap,
         rows: List<VisualRow>,
         width: Int,
         height: Int,
@@ -167,8 +317,9 @@ class OcrLayoutParser {
 
         if (rawBlocks.isEmpty()) {
             val opts = linkedMapOf<String, PointF>()
+            val sel = linkedSetOf<String>()
             val inputs = mutableListOf<PointF>()
-            extractOptionsAndInputs(preamble, width, opts, inputs)
+            extractOptionsAndInputs(bitmap, preamble, width, opts, sel, inputs)
             val text = preamble.joinToString("\n") { it.text }
             val typeHint = detectTypeHint(text)
             return listOf(
@@ -179,6 +330,7 @@ class OcrLayoutParser {
                     detectedTypeHint = typeHint,
                     text = text,
                     optionPoints = opts,
+                    selectedOptions = sel,
                     inputFallbackPoints = inputs,
                     topY = preamble.first().top,
                     bottomY = preamble.last().bottom,
@@ -187,16 +339,35 @@ class OcrLayoutParser {
             )
         }
 
-        return rawBlocks.mapIndexed { idx, raw ->
+        val combinedBlocks = mutableListOf<RawBlock>()
+
+        if (preamble.isNotEmpty()) {
+            val preOpts = linkedMapOf<String, PointF>()
+            val preSel = linkedSetOf<String>()
+            val preInputs = mutableListOf<PointF>()
+            extractOptionsAndInputs(bitmap, preamble, width, preOpts, preSel, preInputs)
+            val preStem = buildStemSignature(preamble, width)
+            val hasFullHeadOptions = (preOpts.containsKey("A") && preOpts.containsKey("B")) ||
+                (preOpts.containsKey("正确") && preOpts.containsKey("错误"))
+            val hasTextArea = preInputs.isNotEmpty() && preStem.length >= 10
+            if ((hasFullHeadOptions && preStem.length >= 6) || hasTextArea) {
+                combinedBlocks.add(RawBlock(questionNumber = null, rows = preamble))
+            }
+        }
+
+        combinedBlocks.addAll(rawBlocks)
+
+        return combinedBlocks.mapIndexed { idx, raw ->
             val opts = linkedMapOf<String, PointF>()
+            val sel = linkedSetOf<String>()
             val inputs = mutableListOf<PointF>()
-            extractOptionsAndInputs(raw.rows, width, opts, inputs)
+            extractOptionsAndInputs(bitmap, raw.rows, width, opts, sel, inputs)
 
             val blockText = raw.rows.joinToString("\n") { it.text }
             val typeHint = detectTypeHint(blockText)
             val topY = raw.rows.first().top
             val bottomY = raw.rows.last().bottom
-            val isLast = idx == rawBlocks.lastIndex
+            val isLast = idx == combinedBlocks.lastIndex
             val isChoice = typeHint != "填空题" && typeHint != "简答题"
 
             val complete = if (!isLast) {
@@ -206,9 +377,9 @@ class OcrLayoutParser {
                     hasBottomAnchor -> if (isChoice) opts.size >= 2 else true
                     typeHint == "判断题" -> {
                         ((opts.containsKey("正确") && opts.containsKey("错误")) || opts.size >= 2) &&
-                            bottomY < height * 0.92f
+                            bottomY < height * 0.91f
                     }
-                    isChoice -> opts.size >= 4 && bottomY < height * 0.92f
+                    isChoice -> opts.size >= 4 && bottomY < height * 0.91f
                     else -> inputs.isNotEmpty() && bottomY < height * 0.88f
                 }
             }
@@ -220,6 +391,7 @@ class OcrLayoutParser {
                 detectedTypeHint = typeHint,
                 text = blockText,
                 optionPoints = opts,
+                selectedOptions = sel,
                 inputFallbackPoints = inputs,
                 topY = topY,
                 bottomY = bottomY,
@@ -229,9 +401,11 @@ class OcrLayoutParser {
     }
 
     private fun extractOptionsAndInputs(
+        bitmap: Bitmap,
         rows: List<VisualRow>,
         screenWidth: Int,
         optionPoints: MutableMap<String, PointF>,
+        selectedOptions: MutableSet<String>,
         inputFallbackPoints: MutableList<PointF>
     ) {
         val optionRegex = Regex("^[(（\\[【]?\\s*([A-H])(?:[.、:：)）\\]】\\s]|$)")
@@ -239,10 +413,13 @@ class OcrLayoutParser {
 
         for (row in rows) {
             val t = row.text.trim()
-            val firstBox = row.firstLine.rect
+            val firstLine = row.firstLine
+            val firstBox = firstLine.rect
+            val badgeBox = computeLetterBadgeRect(firstLine.firstElementRect)
+
             val safeTapPoint = PointF(
-                minOf(firstBox.exactCenterX(), screenWidth * 0.42f),
-                firstBox.exactCenterY()
+                minOf(badgeBox.exactCenterX(), screenWidth * 0.42f),
+                badgeBox.exactCenterY()
             )
 
             val match = optionRegex.find(t)
@@ -250,23 +427,36 @@ class OcrLayoutParser {
                 val letter = match.groupValues[1]
                 optionPoints.putIfAbsent(letter, safeTapPoint)
 
+                val selected = isBadgeFilledWithAccent(bitmap, badgeBox, screenWidth, checkLeftRadio = false)
+                if (selected) {
+                    selectedOptions.add(letter)
+                }
+
                 val body = t.removePrefix(match.value).trim()
                 if (isTrueText(body)) {
                     optionPoints.putIfAbsent("正确", safeTapPoint)
                     optionPoints.putIfAbsent("对", safeTapPoint)
+                    if (selected) selectedOptions.add("正确")
                 } else if (isFalseText(body)) {
                     optionPoints.putIfAbsent("错误", safeTapPoint)
                     optionPoints.putIfAbsent("错", safeTapPoint)
+                    if (selected) selectedOptions.add("错误")
                 }
             } else {
                 when {
                     isTrueText(t) -> {
                         optionPoints.putIfAbsent("正确", safeTapPoint)
                         optionPoints.putIfAbsent("对", safeTapPoint)
+                        if (isBadgeFilledWithAccent(bitmap, badgeBox, screenWidth, checkLeftRadio = true)) {
+                            selectedOptions.add("正确")
+                        }
                     }
                     isFalseText(t) -> {
                         optionPoints.putIfAbsent("错误", safeTapPoint)
                         optionPoints.putIfAbsent("错", safeTapPoint)
+                        if (isBadgeFilledWithAccent(bitmap, badgeBox, screenWidth, checkLeftRadio = true)) {
+                            selectedOptions.add("错误")
+                        }
                     }
                 }
             }
@@ -275,6 +465,68 @@ class OcrLayoutParser {
                 inputFallbackPoints.add(PointF(screenWidth * 0.45f, row.bottom + 45f))
             }
         }
+    }
+
+    private fun computeLetterBadgeRect(elemRect: Rect): Rect {
+        val h = elemRect.height().coerceAtLeast(16)
+        val maxW = (h * 1.45f).toInt()
+        return if (elemRect.width() > maxW) {
+            Rect(elemRect.left, elemRect.top, elemRect.left + maxW, elemRect.bottom)
+        } else {
+            elemRect
+        }
+    }
+
+    private fun isBadgeFilledWithAccent(
+        bitmap: Bitmap,
+        badgeRect: Rect,
+        screenWidth: Int,
+        checkLeftRadio: Boolean
+    ): Boolean {
+        val radius = (badgeRect.height() * 0.85f)
+            .coerceIn(screenWidth * 0.016f, screenWidth * 0.036f)
+        val centerRatio = sampleAccentRatio(bitmap, badgeRect.exactCenterX(), badgeRect.exactCenterY(), radius)
+        if (centerRatio >= 0.40f) return true
+
+        if (checkLeftRadio && badgeRect.left > screenWidth * 0.09f) {
+            val leftCx = badgeRect.left - screenWidth * 0.052f
+            val leftRatio = sampleAccentRatio(bitmap, leftCx, badgeRect.exactCenterY(), radius)
+            if (leftRatio >= 0.40f) return true
+        }
+        return false
+    }
+
+    private fun sampleAccentRatio(bitmap: Bitmap, cx: Float, cy: Float, radius: Float): Float {
+        val w = bitmap.width
+        val h = bitmap.height
+        val x0 = (cx - radius).toInt().coerceIn(0, w - 1)
+        val x1 = (cx + radius).toInt().coerceIn(0, w - 1)
+        val y0 = (cy - radius).toInt().coerceIn(0, h - 1)
+        val y1 = (cy + radius).toInt().coerceIn(0, h - 1)
+        val r2 = radius * radius
+
+        val hsv = FloatArray(3)
+        var total = 0
+        var accent = 0
+
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val dx = x - cx
+                val dy = y - cy
+                if (dx * dx + dy * dy <= r2) {
+                    total++
+                    Color.colorToHSV(bitmap.getPixel(x, y), hsv)
+                    if (hsv[1] >= 0.35f && hsv[2] >= 0.30f) {
+                        accent++
+                    }
+                }
+                x += 2
+            }
+            y += 2
+        }
+        return if (total > 0) accent.toFloat() / total.toFloat() else 0f
     }
 
     private fun isTrueText(s: String): Boolean {

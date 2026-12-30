@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FactCheck
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RemoveRedEye
@@ -247,7 +249,7 @@ fun ConfigScreen() {
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.2",
+                                text = "v1.4",
                                 color = BrandBlue,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -257,8 +259,8 @@ fun ConfigScreen() {
                     }
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "单步精准 · 章节滚屏连答 · 多模态识图",
-                        fontSize = 12.5.sp,
+                        text = "精准无惯性滚屏 · 自动跳过已做 · 全卷回扫查漏",
+                        fontSize = 12.sp,
                         color = TextSecondary
                     )
                 }
@@ -391,47 +393,16 @@ fun ConfigScreen() {
 
                 Spacer(Modifier.height(12.dp))
 
-                Surface(
-                    color = if (config.enableVision) Color(0xFFEFF6FF) else Color(0xFFF8FAFC),
-                    shape = RoundedCornerShape(13.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (config.enableVision) Color(0xFFBFDBFE) else CardBorder
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { config = config.copy(enableVision = !config.enableVision) }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.RemoveRedEye,
-                            contentDescription = null,
-                            tint = if (config.enableVision) BrandBlue else TextSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "多模态识图模式",
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextPrimary
-                            )
-                            Text(
-                                text = "含公式、电路图或图片选项时开启（需选视觉模型）",
-                                fontSize = 11.5.sp,
-                                color = TextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = config.enableVision,
-                            onCheckedChange = { config = config.copy(enableVision = it) }
-                        )
+                ToggleSettingRow(
+                    icon = Icons.Rounded.RemoveRedEye,
+                    title = "多模态识图模式",
+                    subtitle = "含公式、电路图或图片选项时开启（需选视觉模型）",
+                    checked = config.enableVision,
+                    onCheckedChange = {
+                        config = config.copy(enableVision = it)
+                        store.save(config)
                     }
-                }
+                )
 
                 Spacer(Modifier.height(14.dp))
 
@@ -519,15 +490,92 @@ fun ConfigScreen() {
                 }
             }
 
+            SectionCard(title = "智能答题策略", subtitle = "默认开启，实时生效，专为章节测验长短题混排优化") {
+                ToggleSettingRow(
+                    icon = Icons.Rounded.FastForward,
+                    title = "自动跳过已做题目",
+                    subtitle = "检测实心高亮选项或已填输入框，自动跳过不重复点击",
+                    checked = config.skipAnswered,
+                    onCheckedChange = {
+                        config = config.copy(skipAnswered = it)
+                        store.save(config)
+                    }
+                )
+                Spacer(Modifier.height(10.dp))
+                ToggleSettingRow(
+                    icon = Icons.Rounded.FactCheck,
+                    title = "完成后自动回扫查漏",
+                    subtitle = "滚屏到底后自动向上复查全卷，发现漏题或未点中立即补答",
+                    checked = config.auditAfterFinish,
+                    onCheckedChange = {
+                        config = config.copy(auditAfterFinish = it)
+                        store.save(config)
+                    }
+                )
+            }
+
             SectionCard(title = "悬浮窗模式说明", subtitle = "录屏弹窗请选择「共享整个屏幕」") {
-                ModeHintRow("单步答题", "仅答当前屏幕内的完整题，适合人工把控节奏", BrandBlue)
+                ModeHintRow("单步答题", "仅答当前屏幕内的完整未做题，适合人工把控节奏", BrandBlue)
                 Spacer(Modifier.height(8.dp))
-                ModeHintRow("滚屏连答", "适合章节测验瀑布流，自动同屏多题连选并下滑，到底暂停", SuccessGreen)
+                ModeHintRow("滚屏连答", "自适应无惯性精准拖动，按题块长度动态滚屏，到底后自动向上回扫查漏", SuccessGreen)
                 Spacer(Modifier.height(8.dp))
                 ModeHintRow("翻页连答", "适合单题一页带「下一题」按钮的界面，到交卷页自动暂停", Color(0xFF7C3AED))
             }
 
             Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        color = if (checked) Color(0xFFEFF6FF) else Color(0xFFF8FAFC),
+        shape = RoundedCornerShape(13.dp),
+        border = BorderStroke(
+            1.dp,
+            if (checked) Color(0xFFBFDBFE) else CardBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (checked) BrandBlue else TextSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = subtitle,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = TextSecondary
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange
+            )
         }
     }
 }
