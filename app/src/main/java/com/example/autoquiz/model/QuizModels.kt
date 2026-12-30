@@ -3,13 +3,18 @@ package com.example.autoquiz.model
 import android.graphics.PointF
 import android.graphics.Rect
 
+const val DEFAULT_SHORT_ANSWER_PREFIX =
+    "精简回答：直击核心得分点，去掉铺垫和废话，纯文本输出（禁止使用**、#等Markdown符号），控制在80字以内。"
+
 data class ModelConfig(
     val baseUrl: String = "https://api.deepseek.com/v1",
     val apiKey: String = "",
     val modelId: String = "deepseek-chat",
     val enableVision: Boolean = false,
     val skipAnswered: Boolean = true,
-    val auditAfterFinish: Boolean = true
+    val auditAfterFinish: Boolean = true,
+    val conciseShortAnswer: Boolean = true,
+    val shortAnswerPrefix: String = DEFAULT_SHORT_ANSWER_PREFIX
 )
 
 data class OcrElement(

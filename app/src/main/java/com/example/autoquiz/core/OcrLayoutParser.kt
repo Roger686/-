@@ -941,7 +941,10 @@ class OcrLayoutParser {
         text.contains("多选") -> "多选题"
         text.contains("判断") -> "判断题"
         text.contains("填空") -> "填空题"
-        text.contains("简答") || text.contains("论述") || text.contains("计算题") || text.contains("分析题") -> "简答题"
+        text.contains("简答") || text.contains("论述") || text.contains("计算题") ||
+            text.contains("分析题") || text.contains("名词解释") || text.contains("主观题") ||
+            text.contains("问答") || text.contains("辨析") || text.contains("案例分析") ||
+            text.contains("材料分析") || text.contains("应用题") || text.contains("证明题") -> "简答题"
         text.contains("单选") -> "单选题"
         else -> "未知题型（请自行判断）"
     }

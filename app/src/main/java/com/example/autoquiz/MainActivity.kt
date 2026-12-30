@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RemoveRedEye
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.ShortText
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -85,6 +86,12 @@ private val PRESETS = listOf(
     ApiPreset("通义视觉", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-vl-max", true),
     ApiPreset("硅基流动", "https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V3", false),
     ApiPreset("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4v-flash", true)
+)
+
+private val SHORT_ANSWER_PRESETS = listOf(
+    "极简 50字内" to "极简回答：仅输出最核心的一两句结论或关键词，不要任何展开解释和Markdown符号，严格控制在50字以内。",
+    "标准 80字内" to "精简回答：直击核心得分点，去掉铺垫和废话，纯文本输出（禁止使用**、#等Markdown符号），控制在80字以内。",
+    "分点 120字内" to "精简分点回答：用 1. 2. 3. 直接列出核心要点，每点不超过20字，不要铺垫和Markdown符号，总计120字以内。"
 )
 
 class MainActivity : ComponentActivity() {
@@ -249,7 +256,7 @@ fun ConfigScreen() {
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.8.2",
+                                text = "v1.9",
                                 color = BrandBlue,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -512,6 +519,58 @@ fun ConfigScreen() {
                         store.save(config)
                     }
                 )
+                Spacer(Modifier.height(10.dp))
+                ToggleSettingRow(
+                    icon = Icons.Rounded.ShortText,
+                    title = "简答题精简前置条件",
+                    subtitle = "搜索简答/论述/名词解释等主观题时自动附加精简约束，并自动去除Markdown符号",
+                    checked = config.conciseShortAnswer,
+                    onCheckedChange = {
+                        config = config.copy(conciseShortAnswer = it)
+                        store.save(config)
+                    }
+                )
+                if (config.conciseShortAnswer) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for ((label, promptText) in SHORT_ANSWER_PRESETS) {
+                            val selected = config.shortAnswerPrefix.trim() == promptText
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    config = config.copy(shortAnswerPrefix = promptText)
+                                    store.save(config)
+                                },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = config.shortAnswerPrefix,
+                        onValueChange = {
+                            config = config.copy(shortAnswerPrefix = it)
+                            store.save(config)
+                        },
+                        label = { Text("简答题前置条件（可自定义）") },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(13.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             SectionCard(title = "悬浮窗模式说明", subtitle = "录屏弹窗请选择「共享整个屏幕」") {
