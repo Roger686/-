@@ -678,9 +678,19 @@ class FloatingControlService : Service() {
 
                         if (answeredOnScreen) {
                             if (!alreadyInSession) {
-                                handledBlocks.add(block)
-                                skippedCount++
-                                justSkippedLabels.add(block.questionNumber?.let { "${it}题" } ?: block.id)
+                                // 若为顶部残缺无题号块（通常是上一屏已做题滑出一半的残尾），静默跳过，不污染已答记录也不虚增计数
+                                val isTopFragment = block.questionNumber == null &&
+                                    handledBlocks.any { prev ->
+                                        block.stemSignature.length >= 6 &&
+                                            prev.stemSignature.contains(block.stemSignature.take(10))
+                                    }
+                                if (!isTopFragment) {
+                                    if (block.questionNumber != null || block.stemSignature.length >= 12) {
+                                        handledBlocks.add(block)
+                                    }
+                                    skippedCount++
+                                    justSkippedLabels.add(block.questionNumber?.let { "${it}题" } ?: block.id)
+                                }
                             }
                             continue
                         }

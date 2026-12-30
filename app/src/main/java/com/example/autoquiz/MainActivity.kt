@@ -249,7 +249,7 @@ fun ConfigScreen() {
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.7",
+                                text = "v1.8.2",
                                 color = BrandBlue,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
